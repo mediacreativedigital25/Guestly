@@ -7,7 +7,7 @@ import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { parseFirestoreDate, canUserAccessEvent, getOperatorLabel, getRoleLabel, isEventExpired, isEventInactiveOrExpired, shouldHideServiceInfo, formatGuestFullName } from '../lib/utils';
 import { showAlert } from '../lib/alerts';
 import { useAuth } from '../AuthContext';
-import { Guest, SouvenirItem, SouvenirLog, EventRecord, StaffConfirmationSource } from '../types';
+import { Guest, SouvenirItem, SouvenirLog, EventRecord, StaffConfirmationSource, PaxAuditLog } from '../types';
 import { 
   CheckCircle, 
   AlertCircle, 
@@ -56,6 +56,7 @@ import {
 import ScannerStressTestModal from '../components/ScannerStressTestModal';
 import { Modal } from '../components/Modal';
 import { StaffGuestConfirmationModal, formatStaffConfirmationSource } from '../components/StaffGuestConfirmationModal';
+import { PaxSouvenirConfirmationModal } from '../components/PaxSouvenirConfirmationModal';
 import { souvenirStorage, parseSouvenirBatchQrPayload } from '../services/souvenirStorage';
 import { offlineSyncService, OfflineSnapshotMeta } from '../services/offlineSyncService';
 
@@ -245,6 +246,33 @@ export default function Scanner() {
     pax: number;
     category?: string;
   } | null>(null);
+
+  // Quick Pax & Souvenir Confirmation Modal State
+  const [paxConfirmModal, setPaxConfirmModal] = useState<{
+    guest: Guest;
+    checkInMethod: 'scan' | 'manual';
+    rawDecodedText: string;
+    isEditMode?: boolean;
+  } | null>(null);
+  const [isSubmittingPaxConfirm, setIsSubmittingPaxConfirm] = useState(false);
+  const [askPaxAndSouvenir, setAskPaxAndSouvenir] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    const saved = localStorage.getItem(`guestly_ask_pax_souvenir_${eventId}`);
+    return saved !== null ? saved === 'true' : true;
+  });
+
+  const handleToggleAskPaxAndSouvenir = () => {
+    setAskPaxAndSouvenir((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined' && eventId) {
+        localStorage.setItem(`guestly_ask_pax_souvenir_${eventId}`, String(next));
+      }
+      return next;
+    });
+  };
+
+  // Filter for Riwayat Check-In & Souvenir
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'delta_surge' | 'has_souvenir'>('all');
   
   // Souvenir Station Integration
   const [stationMode, setStationMode] = useState<'checkin' | 'checkin_souvenir' | 'souvenir_only'>(() => {
@@ -942,10 +970,99 @@ export default function Scanner() {
 
   const activeSouvenir = souvenirs.find(s => s.id === selectedSouvenirId) || souvenirs[0];
 
+  const handleConfirmPaxModal = async (data: {
+    actualPax: number;
+    souvenirCount: number;
+    note: string;
+  }) => {
+    if (!paxConfirmModal || isSubmittingPaxConfirm || !eventId) return;
+    setIsSubmittingPaxConfirm(true);
+
+    const { guest, checkInMethod, rawDecodedText, isEditMode } = paxConfirmModal;
+
+    try {
+      if (isEditMode) {
+        // Edit / Correction of existing attended guest
+        const nowIso = new Date().toISOString();
+        const initialPaxVal = Math.max(1, Number(guest.initialPax ?? guest.pax ?? 1));
+        const actualPaxVal = Math.max(1, Number(data.actualPax));
+        const paxDeltaVal = actualPaxVal - initialPaxVal;
+        const actualSouvenirCountVal = Math.max(0, Number(data.souvenirCount));
+        const souvenirGiven = actualSouvenirCountVal > 0;
+
+        const newAuditLog: PaxAuditLog = {
+          timestamp: nowIso,
+          operator: currentOperator,
+          action: 'edit_pax_souvenir',
+          initialPax: initialPaxVal,
+          actualPax: actualPaxVal,
+          paxDelta: paxDeltaVal,
+          initialSouvenirCount: guest.actualSouvenirCount ?? (guest.souvenirTaken ? 1 : 0),
+          actualSouvenirCount: actualSouvenirCountVal,
+          note: data.note || undefined,
+        };
+
+        const nextAuditLogs = [...(guest.paxAuditLogs || []), newAuditLog];
+
+        const updates: Partial<Guest> = {
+          pax: actualPaxVal,
+          actualPax: actualPaxVal,
+          initialPax: initialPaxVal,
+          paxDelta: paxDeltaVal,
+          actualSouvenirCount: actualSouvenirCountVal,
+          checkInNotes: data.note,
+          paxAuditLogs: nextAuditLogs,
+          ...(souvenirGiven
+            ? {
+                souvenirTaken: true,
+                souvenirName: guest.souvenirName || activeSouvenir?.name || 'Souvenir',
+                souvenirTakenAt: guest.souvenirTakenAt || nowIso,
+                souvenirTakenBy: currentOperator,
+                souvenirQuantity: actualSouvenirCountVal,
+              }
+            : {
+                souvenirTaken: false,
+                souvenirQuantity: 0,
+              }),
+        };
+
+        await supabaseDb.updateGuest(guest.id!, updates);
+        offlineSyncService.updateGuestInSnapshot(eventId, guest.id!, updates);
+
+        const updatedGuestObj: Guest = { ...guest, ...updates };
+        applyDeltaGuestsToState([updatedGuestObj]);
+
+        playBeep();
+        showAlert(
+          'Data Kehadiran Diperbarui',
+          `Realisasi hadir ${guest.name} disesuaikan menjadi ${actualPaxVal} orang (Souvenir: ${actualSouvenirCountVal} pcs).`,
+          'success'
+        );
+        setPaxConfirmModal(null);
+      } else {
+        // Direct confirmation for new scan
+        setPaxConfirmModal(null);
+        await processTicket(rawDecodedText, {
+          checkInMethod,
+          customPax: data.actualPax,
+          customSouvenirCount: data.souvenirCount,
+          note: data.note,
+          isDirectConfirm: true,
+        });
+      }
+    } catch (err: any) {
+      console.error('Error confirming pax & souvenir:', err);
+      showAlert('Gagal Menyimpan', err?.message || 'Terjadi kesalahan saat menyimpan data kehadiran.', 'error');
+    } finally {
+      setIsSubmittingPaxConfirm(false);
+    }
+  };
+
   const executeOnlineTicketTransaction = async (
     code: string,
     method: 'scan' | 'manual' = 'scan',
-    cancelSignal?: { cancelled: boolean }
+    cancelSignal?: { cancelled: boolean },
+    options?: { customPax?: number; customSouvenirCount?: number; note?: string }
   ) => {
     // 1. Direct single-row indexed query in Supabase scoped strictly to current eventId
     let freshGuest = await supabaseDb.getGuestByTicket(eventId!, code).catch(() => null);
@@ -1098,14 +1215,39 @@ export default function Scanner() {
         throw error;
       }
 
+      const initialPaxVal = Math.max(1, Number(guestData.initialPax ?? guestData.pax ?? 1));
+      const actualPaxVal = options?.customPax !== undefined ? Math.max(1, Number(options.customPax)) : initialPaxVal;
+      const paxDeltaVal = actualPaxVal - initialPaxVal;
+
       let souvenirGiven = false;
       let targetSouvenirName = '';
+      let actualSouvenirCountVal = 0;
 
       const isAlreadyTaken = guestData.souvenirTaken || souvenirStorage.isGuestTaken(eventId!, guestDocId);
-      if (activeSouvenir && activeSouvenir.id && !isAlreadyTaken && (activeSouvenir.remainingStock || 0) > 0) {
+      if (options?.customSouvenirCount !== undefined) {
+        actualSouvenirCountVal = Math.max(0, Number(options.customSouvenirCount));
+        souvenirGiven = actualSouvenirCountVal > 0;
+        if (souvenirGiven && activeSouvenir) {
+          targetSouvenirName = activeSouvenir.name;
+        }
+      } else if (activeSouvenir && activeSouvenir.id && !isAlreadyTaken && (activeSouvenir.remainingStock || 0) > 0) {
         souvenirGiven = true;
+        actualSouvenirCountVal = 1;
         targetSouvenirName = activeSouvenir.name;
       }
+
+      const newAuditLog: PaxAuditLog = {
+        timestamp: nowIso,
+        operator: currentOperator,
+        action: 'checkin_confirm',
+        initialPax: initialPaxVal,
+        actualPax: actualPaxVal,
+        paxDelta: paxDeltaVal,
+        initialSouvenirCount: 0,
+        actualSouvenirCount: actualSouvenirCountVal,
+        note: options?.note || undefined,
+      };
+      const nextAuditLogs = [...(guestData.paxAuditLogs || []), newAuditLog];
 
       if (cancelSignal?.cancelled) {
         throw new Error('BALLROOM_SIGNAL_TIMEOUT');
@@ -1120,12 +1262,20 @@ export default function Scanner() {
           checkInTime: nowIso,
           checkInStaff: currentOperator,
           checkInMethod: method,
+          pax: actualPaxVal,
+          actualPax: actualPaxVal,
+          initialPax: initialPaxVal,
+          paxDelta: paxDeltaVal,
+          actualSouvenirCount: actualSouvenirCountVal,
+          checkInNotes: options?.note,
+          paxAuditLogs: nextAuditLogs,
           ...(souvenirGiven
             ? {
                 souvenirTaken: true,
                 souvenirName: targetSouvenirName,
                 souvenirTakenAt: nowIso,
                 souvenirTakenBy: currentOperator,
+                souvenirQuantity: actualSouvenirCountVal,
               }
             : {}),
         },
@@ -1156,6 +1306,13 @@ export default function Scanner() {
         checkInTime: nowIso,
         checkInStaff: currentOperator,
         checkInMethod: method,
+        pax: actualPaxVal,
+        actualPax: actualPaxVal,
+        initialPax: initialPaxVal,
+        paxDelta: paxDeltaVal,
+        actualSouvenirCount: actualSouvenirCountVal,
+        checkInNotes: options?.note,
+        paxAuditLogs: nextAuditLogs,
         ...(souvenirGiven
           ? {
               souvenirTaken: true,
@@ -1163,6 +1320,7 @@ export default function Scanner() {
               souvenirName: targetSouvenirName,
               souvenirTakenAt: nowIso,
               souvenirTakenBy: currentOperator,
+              souvenirQuantity: actualSouvenirCountVal,
             }
           : {}),
         updatedAt: nowIso,
@@ -1174,7 +1332,11 @@ export default function Scanner() {
         category: guestData.category || '',
         session: guestData.session || '',
         tableNumber: guestData.tableNumber || '',
-        pax: guestData.pax,
+        pax: actualPaxVal,
+        actualPax: actualPaxVal,
+        initialPax: initialPaxVal,
+        paxDelta: paxDeltaVal,
+        actualSouvenirCount: actualSouvenirCountVal,
         souvenirGiven,
         souvenirName: targetSouvenirName,
         guestDocId,
@@ -1192,6 +1354,24 @@ export default function Scanner() {
         throw error;
       }
 
+      const initialPaxVal = Math.max(1, Number(guestData.initialPax ?? guestData.pax ?? 1));
+      const actualPaxVal = options?.customPax !== undefined ? Math.max(1, Number(options.customPax)) : initialPaxVal;
+      const paxDeltaVal = actualPaxVal - initialPaxVal;
+      const actualSouvenirCountVal = options?.customSouvenirCount !== undefined ? Number(options.customSouvenirCount) : 0;
+
+      const newAuditLog: PaxAuditLog = {
+        timestamp: nowIso,
+        operator: currentOperator,
+        action: 'checkin_confirm',
+        initialPax: initialPaxVal,
+        actualPax: actualPaxVal,
+        paxDelta: paxDeltaVal,
+        initialSouvenirCount: 0,
+        actualSouvenirCount: actualSouvenirCountVal,
+        note: options?.note || undefined,
+      };
+      const nextAuditLogs = [...(guestData.paxAuditLogs || []), newAuditLog];
+
       if (cancelSignal?.cancelled) {
         throw new Error('BALLROOM_SIGNAL_TIMEOUT');
       }
@@ -1205,6 +1385,13 @@ export default function Scanner() {
           checkInTime: nowIso,
           checkInStaff: currentOperator,
           checkInMethod: method,
+          pax: actualPaxVal,
+          actualPax: actualPaxVal,
+          initialPax: initialPaxVal,
+          paxDelta: paxDeltaVal,
+          actualSouvenirCount: actualSouvenirCountVal,
+          checkInNotes: options?.note,
+          paxAuditLogs: nextAuditLogs,
         },
         { requireNotAttended: true }
       );
@@ -1232,6 +1419,13 @@ export default function Scanner() {
         checkInTime: nowIso,
         checkInStaff: currentOperator,
         checkInMethod: method,
+        pax: actualPaxVal,
+        actualPax: actualPaxVal,
+        initialPax: initialPaxVal,
+        paxDelta: paxDeltaVal,
+        actualSouvenirCount: actualSouvenirCountVal,
+        checkInNotes: options?.note,
+        paxAuditLogs: nextAuditLogs,
         updatedAt: nowIso,
       };
       applyDeltaGuestsToState([updatedGuestObj]);
@@ -1241,7 +1435,11 @@ export default function Scanner() {
         category: guestData.category || '',
         session: guestData.session || '',
         tableNumber: guestData.tableNumber || '',
-        pax: guestData.pax,
+        pax: actualPaxVal,
+        actualPax: actualPaxVal,
+        initialPax: initialPaxVal,
+        paxDelta: paxDeltaVal,
+        actualSouvenirCount: actualSouvenirCountVal,
         souvenirGiven: false,
         guestDocId,
         mode: 'checkin' as const,
@@ -1386,7 +1584,16 @@ export default function Scanner() {
     }
   };
 
-  const processTicket = async (decodedText: string, options?: { checkInMethod?: 'scan' | 'manual' }) => {
+  const processTicket = async (
+    decodedText: string,
+    options?: {
+      checkInMethod?: 'scan' | 'manual';
+      customPax?: number;
+      customSouvenirCount?: number;
+      note?: string;
+      isDirectConfirm?: boolean;
+    }
+  ) => {
     if (isProcessingRef.current) return;
 
     // Auto-detect Souvenir Physical Batch QR (SV:XXXXX) — zero friction, no mode switch needed
@@ -1433,8 +1640,32 @@ export default function Scanner() {
     code = (code || '').split('?')[0].split('#')[0].trim().toUpperCase();
     console.log("Extracted ticket code:", code);
     
-    if (lastScannedCodeRef.current === code) {
+    if (!options?.isDirectConfirm && lastScannedCodeRef.current === code) {
        return;
+    }
+
+    const currentMemGuests =
+      allGuestsRef.current.length > 0 ? allGuestsRef.current : allGuests;
+
+    // Intercept scan to ask "Bawa berapa orang kak?" & Souvenir count if enabled
+    if (askPaxAndSouvenir && !options?.isDirectConfirm && stationMode !== 'souvenir_only') {
+      let targetGuest = currentMemGuests.find(
+        (g) =>
+          (!g.eventId || g.eventId === eventId) &&
+          ((g.ticketCode || '').trim().toUpperCase() === code || g.id === code)
+      );
+      if (!targetGuest && navigator.onLine && !offlineSyncService.isForceOffline(eventId!)) {
+        targetGuest = (await supabaseDb.getGuestByTicket(eventId!, code).catch(() => null)) || undefined;
+      }
+      if (targetGuest && !targetGuest.attended) {
+        setPaxConfirmModal({
+          guest: targetGuest,
+          checkInMethod,
+          rawDecodedText: decodedText,
+          isEditMode: false,
+        });
+        return;
+      }
     }
     
     isProcessingRef.current = true;
@@ -1452,6 +1683,10 @@ export default function Scanner() {
         session: string;
         tableNumber?: string;
         pax?: number;
+        actualPax?: number;
+        initialPax?: number;
+        paxDelta?: number;
+        actualSouvenirCount?: number;
         souvenirGiven: boolean;
         souvenirName?: string;
         guestDocId: string;
@@ -1459,9 +1694,6 @@ export default function Scanner() {
         wasAlreadyAttended: boolean;
         processedOffline?: boolean;
       };
-
-      const currentMemGuests =
-        allGuestsRef.current.length > 0 ? allGuestsRef.current : allGuests;
 
       if (shouldUseOfflineDirectly) {
         transactionResult = offlineSyncService.processTicketLocally({
@@ -1472,6 +1704,9 @@ export default function Scanner() {
           currentOperator,
           inMemoryGuests: currentMemGuests,
           checkInMethod,
+          customPax: options?.customPax,
+          customSouvenirCount: options?.customSouvenirCount,
+          note: options?.note,
         });
       } else {
         // Smart 2.5s Timeout with cancellation guard: prevents double writes/logs if ballroom signal lags
@@ -1485,7 +1720,11 @@ export default function Scanner() {
             }, 2500);
           });
           transactionResult = await Promise.race([
-            executeOnlineTicketTransaction(code, checkInMethod, cancelSignal),
+            executeOnlineTicketTransaction(code, checkInMethod, cancelSignal, {
+              customPax: options?.customPax,
+              customSouvenirCount: options?.customSouvenirCount,
+              note: options?.note,
+            }),
             timeoutPromise,
           ]);
         } catch (onlineErr: any) {
@@ -1512,6 +1751,9 @@ export default function Scanner() {
             currentOperator,
             inMemoryGuests: currentMemGuests,
             checkInMethod,
+            customPax: options?.customPax,
+            customSouvenirCount: options?.customSouvenirCount,
+            note: options?.note,
           });
         } finally {
           if (timeoutId) clearTimeout(timeoutId);
@@ -1523,6 +1765,7 @@ export default function Scanner() {
 
         // Record log and update storage outside transaction
         if (transactionResult.souvenirGiven && activeSouvenir) {
+          const souvenirQty = Math.max(1, Number(transactionResult.actualSouvenirCount || 1));
           souvenirStorage.recordGuestTake(eventId!, transactionResult.guestDocId, {
             souvenirId: activeSouvenir.id!,
             souvenirName: activeSouvenir.name,
@@ -1537,7 +1780,7 @@ export default function Scanner() {
             guestId: transactionResult.guestDocId,
             guestName: transactionResult.name,
             ticketCode: code,
-            quantity: 1,
+            quantity: souvenirQty,
             action: 'TAKE',
             notes: transactionResult.mode === 'souvenir_only' 
               ? 'Scan penukaran di loket souvenir' 
@@ -1559,6 +1802,7 @@ export default function Scanner() {
         );
         const guestTable = transactionResult.tableNumber || matchedGuestObj?.tableNumber || '';
         const guestPax =
+          transactionResult.actualPax ??
           transactionResult.pax ??
           (matchedGuestObj?.pax ? Math.max(1, Number(matchedGuestObj.pax)) : undefined);
 
@@ -1575,6 +1819,11 @@ export default function Scanner() {
               session: transactionResult.session,
               tableNumber: guestTable || undefined,
               pax: guestPax,
+              actualPax: transactionResult.actualPax,
+              initialPax: transactionResult.initialPax,
+              paxDelta: transactionResult.paxDelta,
+              actualSouvenirCount: transactionResult.actualSouvenirCount,
+              checkInNotes: options?.note,
               attended: true,
               attendedAt: nowIso,
               checkInTime: nowIso,
@@ -2499,6 +2748,27 @@ export default function Scanner() {
               )}
             </div>
           )}
+
+          {/* Toggle Mode Konfirmasi Pax (Opsi A Popup vs Kilat) */}
+          {stationMode !== 'souvenir_only' && (
+            <button
+              type="button"
+              onClick={handleToggleAskPaxAndSouvenir}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-all cursor-pointer ${
+                askPaxAndSouvenir
+                  ? 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                  : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200/70'
+              }`}
+              title={
+                askPaxAndSouvenir
+                  ? 'Saat scan, muncul pop-up untuk konfirmasi jumlah orang (Pax) & souvenir'
+                  : 'Mode Kilat: Scan langsung check-in sesuai kuota undangan tanpa pop-up'
+              }
+            >
+              <UserCheck className={`w-3.5 h-3.5 ${askPaxAndSouvenir ? 'text-indigo-600' : 'text-slate-500'}`} />
+              <span>Konfirmasi Pax: {askPaxAndSouvenir ? 'Aktif' : 'Kilat'}</span>
+            </button>
+          )}
         </div>
 
         {/* Quick Stats Summary & Collapsible Toggle */}
@@ -3270,6 +3540,45 @@ export default function Scanner() {
             )}
           </div>
 
+          {/* Filter Tabs for Riwayat Check-In & Souvenir */}
+          {stationMode !== 'souvenir_only' && !historySearch.trim() && (
+            <div className="flex items-center gap-1.5 mb-2.5 overflow-x-auto pb-0.5">
+              <button
+                type="button"
+                onClick={() => setHistoryFilter('all')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap border transition-colors cursor-pointer ${
+                  historyFilter === 'all'
+                    ? 'bg-slate-800 text-white border-slate-800'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                Semua Hadir
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryFilter('delta_surge')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap border transition-colors cursor-pointer ${
+                  historyFilter === 'delta_surge'
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'bg-amber-50/70 text-amber-800 border-amber-200 hover:bg-amber-100'
+                }`}
+              >
+                ⚡ Lonjakan +Pax
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistoryFilter('has_souvenir')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap border transition-colors cursor-pointer ${
+                  historyFilter === 'has_souvenir'
+                    ? 'bg-purple-600 text-white border-purple-600'
+                    : 'bg-purple-50/70 text-purple-800 border-purple-200 hover:bg-purple-100'
+                }`}
+              >
+                🎁 Ada Souvenir
+              </button>
+            </div>
+          )}
+
           {/* Feed Content */}
           <div className="flex-1 overflow-y-auto space-y-2 max-h-[460px] pr-1">
             {/* Mode 1: Check-in Saja Feed */}
@@ -3351,9 +3660,19 @@ export default function Scanner() {
                               </div>
                             </div>
                             <div className="text-right shrink-0 flex flex-col items-end gap-1">
-                              <span className="text-[11px] font-mono font-medium text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded border border-emerald-200">
-                                {timeStr}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[11px] font-mono font-medium text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded border border-emerald-200">
+                                  {timeStr}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setPaxConfirmModal({ guest, checkInMethod: guest.checkInMethod || 'scan', rawDecodedText: guest.ticketCode || '', isEditMode: true })}
+                                  className="p-1 rounded bg-slate-100 hover:bg-blue-600 hover:text-white text-slate-600 transition-colors shadow-2xs cursor-pointer"
+                                  title="Edit Pax & Souvenir"
+                                >
+                                  <Edit3 className="w-3 h-3" />
+                                </button>
+                              </div>
                               <span className={`inline-flex items-center gap-1 text-[9px] font-semibold px-1.5 py-0.5 rounded border ${
                                 isManual 
                                   ? 'text-amber-800 bg-amber-100/80 border-amber-200' 
@@ -3400,31 +3719,61 @@ export default function Scanner() {
                     </div>
                   );
                 })()
-              ) : recentScans.filter(g => g.attended).length === 0 ? (
-                <div className="text-center py-12 text-slate-400">
-                  <Clock className="w-8 h-8 mx-auto opacity-40 mb-2" />
-                  <p className="text-xs font-medium">Belum ada tamu yang check-in di gate.</p>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Daftar tamu yang masuk pintu acara akan muncul di sini secara real-time.</p>
-                </div>
-              ) : (
-                recentScans.filter(g => g.attended).map((guest, idx) => {
+              ) : (() => {
+                const filteredCheckinScans = recentScans.filter((g) => {
+                  if (!g.attended) return false;
+                  if (historyFilter === 'delta_surge') {
+                    return (
+                      (g.paxDelta !== undefined && g.paxDelta > 0) ||
+                      (g.actualPax !== undefined && g.initialPax !== undefined && g.actualPax > g.initialPax)
+                    );
+                  }
+                  if (historyFilter === 'has_souvenir') {
+                    return Boolean(g.souvenirTaken || (g.actualSouvenirCount && g.actualSouvenirCount > 0));
+                  }
+                  return true;
+                });
+                if (filteredCheckinScans.length === 0) {
+                  return (
+                    <div className="text-center py-12 text-slate-400">
+                      <Clock className="w-8 h-8 mx-auto opacity-40 mb-2" />
+                      <p className="text-xs font-medium">
+                        {historyFilter === 'all' ? 'Belum ada tamu yang check-in di gate.' : 'Tidak ada tamu pada kategori filter ini.'}
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">Daftar tamu yang masuk pintu acara akan muncul di sini secara real-time.</p>
+                    </div>
+                  );
+                }
+                return filteredCheckinScans.map((guest, idx) => {
                   const attendedDate = guest.attendedAt ? parseFirestoreDate(guest.attendedAt) : null;
                   const timeStr = attendedDate ? attendedDate.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-';
                   const isManual = guest.checkInMethod === 'manual';
+                  const actualPaxNum = Math.max(1, Number(guest.actualPax ?? guest.pax ?? 1));
+                  const deltaNum = guest.paxDelta !== undefined ? guest.paxDelta : (guest.initialPax !== undefined ? actualPaxNum - guest.initialPax : 0);
+                  const souvenirQty = guest.actualSouvenirCount !== undefined ? guest.actualSouvenirCount : (guest.souvenirTaken ? 1 : 0);
                   
                   return (
                     <div key={guest.id || idx} className="p-2.5 bg-slate-50 hover:bg-blue-50/40 rounded-md border border-slate-200/80 transition-colors flex items-center justify-between gap-3">
                       <div className="min-w-0">
                         <p className="text-xs font-bold text-slate-900 truncate">{guest.name}</p>
-                        <div className="flex items-center gap-1.5 mt-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                           {guest.category && (
                             <span className="text-[10px] font-medium text-blue-700 bg-blue-50 px-1.5 py-0.2 rounded border border-blue-100">
                               {guest.category}
                             </span>
                           )}
-                          <span className="text-[10px] font-medium text-indigo-700 bg-indigo-50 px-1.5 py-0.2 rounded border border-indigo-100">
-                            {Math.max(1, Number(guest.pax) || 1)} Orang
+                          <span className={`text-[10px] font-medium px-1.5 py-0.2 rounded border ${
+                            deltaNum > 0
+                              ? 'text-amber-800 bg-amber-50 border-amber-200 font-bold'
+                              : 'text-indigo-700 bg-indigo-50 border-indigo-100'
+                          }`}>
+                            👥 {actualPaxNum} Orang{deltaNum > 0 ? ` (+${deltaNum})` : deltaNum < 0 ? ` (${deltaNum})` : ''}
                           </span>
+                          {souvenirQty > 0 && (
+                            <span className="text-[10px] font-medium text-purple-700 bg-purple-50 px-1.5 py-0.2 rounded border border-purple-100">
+                              🎁 {souvenirQty} Pcs
+                            </span>
+                          )}
                           {guest.session && (
                             <span className="text-[10px] text-slate-500">
                               • {guest.session}
@@ -3449,9 +3798,19 @@ export default function Scanner() {
                         </div>
                       </div>
                       <div className="text-right shrink-0 flex flex-col items-end gap-1">
-                        <span className="text-[11px] font-mono font-medium text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200">
-                          {timeStr}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] font-mono font-medium text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200">
+                            {timeStr}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setPaxConfirmModal({ guest, checkInMethod: guest.checkInMethod || 'scan', rawDecodedText: guest.ticketCode || '', isEditMode: true })}
+                            className="p-1 rounded bg-slate-100 hover:bg-blue-600 hover:text-white text-slate-600 transition-colors shadow-2xs cursor-pointer"
+                            title="Edit Pax & Souvenir"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                          </button>
+                        </div>
                         <span className={`inline-flex items-center gap-1 text-[9px] font-semibold px-1.5 py-0.5 rounded border ${
                           isManual 
                             ? 'text-amber-800 bg-amber-100/80 border-amber-200' 
@@ -3463,8 +3822,8 @@ export default function Scanner() {
                       </div>
                     </div>
                   );
-                })
-              )
+                });
+              })()
             )}
 
             {/* Mode 2: Check-in + Souvenir Feed */}
@@ -3545,9 +3904,19 @@ export default function Scanner() {
                               </div>
                             </div>
                             <div className="text-right shrink-0 flex flex-col items-end gap-1">
-                              <span className="text-[11px] font-mono font-medium text-purple-700 bg-purple-50 px-2 py-0.5 rounded border border-purple-200">
-                                {timeStr}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[11px] font-mono font-medium text-purple-700 bg-purple-50 px-2 py-0.5 rounded border border-purple-200">
+                                  {timeStr}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setPaxConfirmModal({ guest, checkInMethod: guest.checkInMethod || 'scan', rawDecodedText: guest.ticketCode || '', isEditMode: true })}
+                                  className="p-1 rounded bg-slate-100 hover:bg-purple-600 hover:text-white text-slate-600 transition-colors shadow-2xs cursor-pointer"
+                                  title="Edit Pax & Souvenir"
+                                >
+                                  <Edit3 className="w-3 h-3" />
+                                </button>
+                              </div>
                               {guest.souvenirTaken ? (
                                 <span className="inline-flex items-center gap-1 text-[9px] font-semibold text-emerald-800 bg-emerald-100 px-1.5 py-0.5 rounded border border-emerald-200 truncate max-w-[120px]">
                                   <Gift className="w-2.5 h-2.5 text-emerald-600 shrink-0" /> {guest.souvenirName || 'Souvenir'} ✓
@@ -3595,27 +3964,55 @@ export default function Scanner() {
                     </div>
                   );
                 })()
-              ) : recentScans.filter(g => g.attended).length === 0 ? (
-                <div className="text-center py-12 text-slate-400">
-                  <Gift className="w-8 h-8 mx-auto opacity-40 mb-2" />
-                  <p className="text-xs font-medium">Belum ada scan terpadu.</p>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Tamu yang check-in dan menerima souvenir akan muncul di sini.</p>
-                </div>
-              ) : (
-                recentScans.filter(g => g.attended).map((guest, idx) => {
+              ) : (() => {
+                const filteredComboScans = recentScans.filter((g) => {
+                  if (!g.attended) return false;
+                  if (historyFilter === 'delta_surge') {
+                    return (
+                      (g.paxDelta !== undefined && g.paxDelta > 0) ||
+                      (g.actualPax !== undefined && g.initialPax !== undefined && g.actualPax > g.initialPax)
+                    );
+                  }
+                  if (historyFilter === 'has_souvenir') {
+                    return Boolean(g.souvenirTaken || (g.actualSouvenirCount && g.actualSouvenirCount > 0));
+                  }
+                  return true;
+                });
+                if (filteredComboScans.length === 0) {
+                  return (
+                    <div className="text-center py-12 text-slate-400">
+                      <Gift className="w-8 h-8 mx-auto opacity-40 mb-2" />
+                      <p className="text-xs font-medium">
+                        {historyFilter === 'all' ? 'Belum ada scan terpadu.' : 'Tidak ada tamu pada kategori filter ini.'}
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">Tamu yang check-in dan menerima souvenir akan muncul di sini.</p>
+                    </div>
+                  );
+                }
+                return filteredComboScans.map((guest, idx) => {
                   const attendedDate = guest.attendedAt ? parseFirestoreDate(guest.attendedAt) : null;
                   const timeStr = attendedDate ? attendedDate.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-';
+                  const actualPaxNum = Math.max(1, Number(guest.actualPax ?? guest.pax ?? 1));
+                  const deltaNum = guest.paxDelta !== undefined ? guest.paxDelta : (guest.initialPax !== undefined ? actualPaxNum - guest.initialPax : 0);
+                  const souvenirQty = guest.actualSouvenirCount !== undefined ? guest.actualSouvenirCount : (guest.souvenirTaken ? 1 : 0);
                   
                   return (
                     <div key={guest.id || idx} className="p-2.5 bg-slate-50 hover:bg-purple-50/40 rounded-md border border-slate-200/80 transition-colors flex items-center justify-between gap-3">
                       <div className="min-w-0">
                         <p className="text-xs font-bold text-slate-900 truncate">{guest.name}</p>
-                        <div className="flex items-center gap-1.5 mt-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                           {guest.category && (
                             <span className="text-[10px] font-medium text-purple-700 bg-purple-50 px-1.5 py-0.2 rounded border border-purple-100">
                               {guest.category}
                             </span>
                           )}
+                          <span className={`text-[10px] font-medium px-1.5 py-0.2 rounded border ${
+                            deltaNum > 0
+                              ? 'text-amber-800 bg-amber-50 border-amber-200 font-bold'
+                              : 'text-indigo-700 bg-indigo-50 border-indigo-100'
+                          }`}>
+                            👥 {actualPaxNum} Org{deltaNum > 0 ? ` (+${deltaNum})` : deltaNum < 0 ? ` (${deltaNum})` : ''}
+                          </span>
                           <span className="text-[10px] font-mono text-slate-500">
                             {guest.ticketCode}
                           </span>
@@ -3638,12 +4035,22 @@ export default function Scanner() {
                         </div>
                       </div>
                       <div className="text-right shrink-0 flex flex-col items-end gap-1">
-                        <span className="text-[11px] font-mono font-medium text-purple-700 bg-purple-50 px-2 py-0.5 rounded border border-purple-200">
-                          {timeStr}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] font-mono font-medium text-purple-700 bg-purple-50 px-2 py-0.5 rounded border border-purple-200">
+                            {timeStr}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setPaxConfirmModal({ guest, checkInMethod: guest.checkInMethod || 'scan', rawDecodedText: guest.ticketCode || '', isEditMode: true })}
+                            className="p-1 rounded bg-slate-100 hover:bg-purple-600 hover:text-white text-slate-600 transition-colors shadow-2xs cursor-pointer"
+                            title="Edit Pax & Souvenir"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                          </button>
+                        </div>
                         {guest.souvenirTaken ? (
-                          <span className="inline-flex items-center gap-1 text-[9px] font-semibold text-emerald-800 bg-emerald-100 px-1.5 py-0.5 rounded border border-emerald-200 truncate max-w-[120px]">
-                            <Gift className="w-2.5 h-2.5 text-emerald-600 shrink-0" /> {guest.souvenirName || 'Souvenir'} ✓
+                          <span className="inline-flex items-center gap-1 text-[9px] font-semibold text-emerald-800 bg-emerald-100 px-1.5 py-0.5 rounded border border-emerald-200 truncate max-w-[140px]">
+                            <Gift className="w-2.5 h-2.5 text-emerald-600 shrink-0" /> {guest.souvenirName || 'Souvenir'} ({souvenirQty} pcs) ✓
                           </span>
                         ) : (
                           <span className="text-[9px] text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
@@ -3653,8 +4060,8 @@ export default function Scanner() {
                       </div>
                     </div>
                   );
-                })
-              )
+                });
+              })()
             )}
 
             {/* Mode 3: Khusus Meja Souvenir Feed (Loads from Souvenir Logs) */}
@@ -4258,6 +4665,20 @@ export default function Scanner() {
           await persistWalkInGuest(pendingStaffWalkIn.payload, { source, note });
         }}
       />
+
+      {/* Quick Pax & Souvenir Confirmation Modal */}
+      <PaxSouvenirConfirmationModal
+        isOpen={Boolean(paxConfirmModal)}
+        guest={paxConfirmModal?.guest || null}
+        stationMode={stationMode}
+        activeSouvenirName={activeSouvenir?.name}
+        operatorName={currentOperator}
+        isEditMode={paxConfirmModal?.isEditMode}
+        isSubmitting={isSubmittingPaxConfirm}
+        onConfirm={handleConfirmPaxModal}
+        onCancel={() => setPaxConfirmModal(null)}
+      />
     </div>
   );
 }
+

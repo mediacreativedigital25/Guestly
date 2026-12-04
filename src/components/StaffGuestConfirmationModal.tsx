@@ -18,6 +18,7 @@ interface StaffGuestConfirmationModalProps {
   isSubmitting?: boolean;
   onCancel: () => void;
   onConfirm: (source: StaffConfirmationSource, note: string) => void | Promise<void>;
+  inline?: boolean;
 }
 
 const CONFIRMATION_OPTIONS: {
@@ -51,6 +52,7 @@ export function StaffGuestConfirmationModal({
   isSubmitting = false,
   onCancel,
   onConfirm,
+  inline = false,
 }: StaffGuestConfirmationModalProps) {
   const [selectedSource, setSelectedSource] = useState<StaffConfirmationSource | ''>('');
   const [confirmationNote, setConfirmationNote] = useState('');
@@ -69,14 +71,8 @@ export function StaffGuestConfirmationModal({
     onConfirm(selectedSource, confirmationNote.trim());
   };
 
-  return (
-    <div
-      className="fixed inset-0 z-[70] flex items-center justify-center p-3 sm:p-4 bg-slate-900/55 backdrop-blur-xs"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="staff-confirm-guest-title"
-    >
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden">
+  const cardContent = (
+    <div className={inline ? 'bg-white rounded-xl border border-gray-200 shadow-xs w-full max-w-2xl mx-auto overflow-hidden' : 'bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden'}>
         {/* Header */}
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-100">
           <div className="flex items-start gap-3">
@@ -231,6 +227,20 @@ export function StaffGuestConfirmationModal({
           </button>
         </div>
       </div>
+  );
+
+  if (inline) {
+    return cardContent;
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center p-3 sm:p-4 bg-slate-900/55 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="staff-confirm-guest-title"
+    >
+      {cardContent}
     </div>
   );
 }

@@ -1,5 +1,13 @@
 import { supabase } from './supabase';
-import { encodeCheckInStaff, decodeCheckInStaff, encodeSouvenirMeta, decodeSouvenirMeta } from './checkInUtils';
+import {
+  encodeCheckInStaff,
+  decodeCheckInStaff,
+  encodeSouvenirMeta,
+  decodeSouvenirMeta,
+  encodeGuestAddressAndAudit,
+  decodeGuestAddressAndAudit,
+  GuestAuditMeta,
+} from './checkInUtils';
 
 export class Timestamp {
   seconds: number;
@@ -443,6 +451,12 @@ function encodeGuestTitleAndEmail(title?: string | null, email?: string | null):
 
 function rowToGuestModel(row: any): any {
   const { title, email } = decodeGuestTitleAndEmail(row.email);
+  const { address, audit } = decodeGuestAddressAndAudit(row.notes);
+  const initialPax = audit?.initialPax ?? (row.pax ? Number(row.pax) : 1);
+  const actualPax = audit?.actualPax ?? (row.attended ? Number(row.pax || 1) : undefined);
+  const paxDelta = audit?.paxDelta ?? (actualPax !== undefined && initialPax !== undefined ? actualPax - initialPax : undefined);
+  const actualSouvenirCount = audit?.actualSouvenirCount ?? (row.souvenir_taken ? 1 : 0);
+
   return hydrateDates({
     id: row.id,
     eventId: row.event_id,
@@ -456,6 +470,12 @@ function rowToGuestModel(row: any): any {
     tableNumber: row.seat || '',
     seat: row.seat || '',
     pax: row.pax ?? 1,
+    initialPax,
+    actualPax,
+    paxDelta,
+    actualSouvenirCount,
+    paxAuditLogs: audit?.paxAuditLogs || [],
+    checkInNotes: audit?.checkInNotes || '',
     session: row.session || '',
     rsvpStatus: row.rsvp_status || row.status || 'pending',
     status: row.status || row.rsvp_status || 'pending',
@@ -471,8 +491,8 @@ function rowToGuestModel(row: any): any {
     souvenirTakenBy: decodeSouvenirMeta(row.souvenir_type).souvenirTakenBy || null,
     wishes: row.wishes || '',
     stickerUrl: row.sticker_url || '',
-    address: row.notes || '',
-    notes: row.notes || '',
+    address,
+    notes: address,
     createdAt: row.created_at || new Date().toISOString(),
     updatedAt: row.updated_at || new Date().toISOString(),
     timestamp: row.updated_at || row.created_at || new Date().toISOString(),
@@ -500,6 +520,26 @@ function guestModelToRow(id: string, eventId: string, data: any, existingRow?: a
   const rawStaffInput = s.checkInStaff !== undefined ? s.checkInStaff : existingRow?.check_in_staff ?? null;
   const rawMethodInput = s.checkInMethod !== undefined ? s.checkInMethod : undefined;
 
+  const existingAudit = decodeGuestAddressAndAudit(existingRow?.notes);
+  const rawAddress = s.address !== undefined ? s.address : s.notes !== undefined ? s.notes : existingAudit.address;
+  const initialPax = s.initialPax !== undefined ? Number(s.initialPax) : existingAudit.audit?.initialPax ?? (existingRow?.pax ?? 1);
+  const actualPax = s.actualPax !== undefined ? Number(s.actualPax) : existingAudit.audit?.actualPax;
+  const paxDelta = s.paxDelta !== undefined ? Number(s.paxDelta) : (actualPax !== undefined ? actualPax - initialPax : existingAudit.audit?.paxDelta);
+  const actualSouvenirCount = s.actualSouvenirCount !== undefined ? Number(s.actualSouvenirCount) : (s.souvenirQuantity !== undefined ? Number(s.souvenirQuantity) : existingAudit.audit?.actualSouvenirCount);
+  const checkInNotes = s.checkInNotes !== undefined ? String(s.checkInNotes).trim() : existingAudit.audit?.checkInNotes;
+  const paxAuditLogs = s.paxAuditLogs !== undefined ? s.paxAuditLogs : existingAudit.audit?.paxAuditLogs;
+
+  const resolvedAudit: GuestAuditMeta = {
+    initialPax,
+    actualPax,
+    paxDelta,
+    actualSouvenirCount,
+    checkInNotes,
+    paxAuditLogs,
+  };
+
+  const resolvedPaxNumber = actualPax !== undefined ? Number(actualPax) : (s.pax !== undefined ? Number(s.pax) : existingRow?.pax ?? 1);
+
   return {
     id,
     event_id: eventId || s.eventId || existingRow?.event_id,
@@ -510,7 +550,7 @@ function guestModelToRow(id: string, eventId: string, data: any, existingRow?: a
     category: s.category !== undefined ? s.category : existingRow?.category ?? 'Reguler',
     qr_code: s.invitationType !== undefined ? (s.invitationType || null) : existingRow?.qr_code ?? null,
     seat: s.tableNumber !== undefined ? s.tableNumber : s.seat !== undefined ? s.seat : existingRow?.seat ?? null,
-    pax: s.pax !== undefined ? Number(s.pax) : existingRow?.pax ?? 1,
+    pax: resolvedPaxNumber,
     session: s.session !== undefined ? s.session : existingRow?.session ?? null,
     status: validStatus,
     rsvp_status: rsvp,
@@ -532,7 +572,7 @@ function guestModelToRow(id: string, eventId: string, data: any, existingRow?: a
     souvenir_time: souvenirTimeRaw ? new Date(souvenirTimeRaw).toISOString() : null,
     wishes: s.wishes !== undefined ? s.wishes : existingRow?.wishes ?? null,
     sticker_url: s.stickerUrl !== undefined ? s.stickerUrl : existingRow?.sticker_url ?? null,
-    notes: s.address !== undefined ? s.address : s.notes !== undefined ? s.notes : existingRow?.notes ?? null,
+    notes: encodeGuestAddressAndAudit(rawAddress, resolvedAudit),
     updated_at: new Date().toISOString(),
   };
 }

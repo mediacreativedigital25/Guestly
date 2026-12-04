@@ -112,3 +112,112 @@ export function decodeSouvenirMeta(
   return { souvenirName: str };
 }
 
+/**
+ * Helper to encode and decode guest actual pax, delta, and audit logs
+ * alongside address in the Supabase 'notes' column without needing DDL schema alterations.
+ *
+ * Format: "Guest Address ||audit:JSON"
+ * Fully backward-compatible with legacy plain notes / address strings.
+ */
+import { PaxAuditLog } from '../types';
+
+export interface GuestAuditMeta {
+  initialPax?: number;
+  actualPax?: number;
+  paxDelta?: number;
+  actualSouvenirCount?: number;
+  checkInNotes?: string;
+  paxAuditLogs?: PaxAuditLog[];
+}
+
+const AUDIT_SEP = ' ||audit:';
+
+export function encodeGuestAddressAndAudit(
+  address?: string | null,
+  audit?: GuestAuditMeta | null
+): string | null {
+  const cleanAddress = typeof address === 'string'
+    ? address.split(AUDIT_SEP)[0].trim()
+    : '';
+
+  if (!audit) {
+    return cleanAddress || null;
+  }
+
+  const hasAudit =
+    audit.initialPax !== undefined ||
+    audit.actualPax !== undefined ||
+    audit.paxDelta !== undefined ||
+    audit.actualSouvenirCount !== undefined ||
+    (audit.checkInNotes && audit.checkInNotes.trim()) ||
+    (audit.paxAuditLogs && audit.paxAuditLogs.length > 0);
+
+  if (!hasAudit) {
+    return cleanAddress || null;
+  }
+
+  try {
+    const jsonStr = JSON.stringify({
+      iPax: audit.initialPax,
+      aPax: audit.actualPax,
+      d: audit.paxDelta,
+      sCount: audit.actualSouvenirCount,
+      notes: audit.checkInNotes,
+      logs: audit.paxAuditLogs,
+    });
+    return cleanAddress ? `${cleanAddress}${AUDIT_SEP}${jsonStr}` : `${AUDIT_SEP}${jsonStr}`;
+  } catch {
+    return cleanAddress || null;
+  }
+}
+
+export function decodeGuestAddressAndAudit(
+  raw?: string | null
+): { address: string; audit?: GuestAuditMeta } {
+  if (!raw) return { address: '' };
+  const str = String(raw).trim();
+  if (!str) return { address: '' };
+
+  const sepIdx = str.indexOf(AUDIT_SEP);
+  if (sepIdx === -1) {
+    const altSepIdx = str.indexOf('||audit:');
+    if (altSepIdx !== -1) {
+      const address = str.slice(0, altSepIdx).trim();
+      const rawJson = str.slice(altSepIdx + '||audit:'.length).trim();
+      try {
+        const parsed = JSON.parse(rawJson);
+        const audit: GuestAuditMeta = {
+          initialPax: typeof parsed.iPax === 'number' ? parsed.iPax : undefined,
+          actualPax: typeof parsed.aPax === 'number' ? parsed.aPax : undefined,
+          paxDelta: typeof parsed.d === 'number' ? parsed.d : undefined,
+          actualSouvenirCount: typeof parsed.sCount === 'number' ? parsed.sCount : undefined,
+          checkInNotes: typeof parsed.notes === 'string' ? parsed.notes : undefined,
+          paxAuditLogs: Array.isArray(parsed.logs) ? parsed.logs : undefined,
+        };
+        return { address, audit };
+      } catch {
+        return { address };
+      }
+    }
+    return { address: str };
+  }
+
+  const address = str.slice(0, sepIdx).trim();
+  const rawJson = str.slice(sepIdx + AUDIT_SEP.length).trim();
+  if (!rawJson) return { address };
+
+  try {
+    const parsed = JSON.parse(rawJson);
+    const audit: GuestAuditMeta = {
+      initialPax: typeof parsed.iPax === 'number' ? parsed.iPax : undefined,
+      actualPax: typeof parsed.aPax === 'number' ? parsed.aPax : undefined,
+      paxDelta: typeof parsed.d === 'number' ? parsed.d : undefined,
+      actualSouvenirCount: typeof parsed.sCount === 'number' ? parsed.sCount : undefined,
+      checkInNotes: typeof parsed.notes === 'string' ? parsed.notes : undefined,
+      paxAuditLogs: Array.isArray(parsed.logs) ? parsed.logs : undefined,
+    };
+    return { address, audit };
+  } catch {
+    return { address };
+  }
+}

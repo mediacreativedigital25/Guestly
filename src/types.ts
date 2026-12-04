@@ -9,6 +9,30 @@ export interface ActiveDeviceSession {
   loggedInAt: number;
 }
 
+export interface UserPresenceSession {
+  userId: string;
+  name: string;
+  email: string;
+  role: Role;
+  staffType?: StaffType;
+  partnerId?: string | null;
+  businessName?: string;
+  ip: string;
+  location: string;
+  city: string;
+  region: string;
+  country: string;
+  isp: string;
+  device: string;
+  deviceType: 'mobile' | 'tablet' | 'desktop' | 'tv';
+  os: string;
+  browser: string;
+  activePath: string;
+  activePageLabel: string;
+  onlineAt: string;
+  lastHeartbeat: number;
+}
+
 export interface User {
   id?: string;
   uid?: string;
@@ -63,6 +87,20 @@ export interface User {
   lastActiveAt?: any;
   lastLoginAt?: any;
   sessionRevoked?: boolean;
+  isOnline?: boolean;
+  lastSeenAt?: any;
+  lastIp?: string;
+  lastCity?: string;
+  lastRegion?: string;
+  lastCountry?: string;
+  lastLocation?: string;
+  lastIsp?: string;
+  lastDevice?: string;
+  lastDeviceType?: 'mobile' | 'tablet' | 'desktop' | 'tv';
+  lastOs?: string;
+  lastBrowser?: string;
+  lastActivePath?: string;
+  lastActivePageLabel?: string;
   createdAt: any;
   updatedAt: any;
 }
@@ -245,6 +283,18 @@ export interface WATemplate {
 
 export type StaffConfirmationSource = 'keluarga' | 'vendor' | 'keluarga_vendor';
 
+export interface PaxAuditLog {
+  timestamp: string;
+  operator: string;
+  action: 'checkin_confirm' | 'edit_pax_souvenir';
+  initialPax: number;
+  actualPax: number;
+  paxDelta: number;
+  initialSouvenirCount?: number;
+  actualSouvenirCount?: number;
+  note?: string;
+}
+
 export interface Guest {
   id?: string;
   eventId: string;
@@ -260,6 +310,11 @@ export interface Guest {
   tableNumber?: string;
   pax?: number;
   rsvpPax?: number;
+  initialPax?: number;
+  actualPax?: number;
+  paxDelta?: number;
+  actualSouvenirCount?: number;
+  paxAuditLogs?: PaxAuditLog[];
   ticketCode: string;
   rsvpStatus: 'pending' | 'attending' | 'declined';
   wishes?: string;
@@ -273,6 +328,7 @@ export interface Guest {
   checkInTime?: any;
   checkInStaff?: string;
   checkInMethod?: 'scan' | 'manual';
+  checkInNotes?: string;
   hasResponded?: boolean;
   souvenirTaken?: boolean;
   souvenirClaimed?: boolean;

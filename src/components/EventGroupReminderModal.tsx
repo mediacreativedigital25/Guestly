@@ -37,6 +37,7 @@ interface EventGroupReminderModalProps {
   event: EventRecord;
   currentAppUser: User | null;
   onEventUpdated?: (updatedLog: NonNullable<EventRecord['groupReminderLog']>) => void;
+  inline?: boolean;
 }
 
 export function EventGroupReminderModal({
@@ -45,6 +46,7 @@ export function EventGroupReminderModal({
   event,
   currentAppUser,
   onEventUpdated,
+  inline = false,
 }: EventGroupReminderModalProps) {
   const [loading, setLoading] = useState(false);
   const [partnerConfig, setPartnerConfig] = useState<PartnerGroupConfig | null>(null);
@@ -230,19 +232,12 @@ export function EventGroupReminderModal({
   const settingsLink =
     currentAppUser?.role === 'superadmin' ? '/auth/login/businesses' : '/auth/login/profile';
 
-  return (
-    <Modal
-      isOpen={isOpen}
-      onClose={onClose}
-      title="Pengingat Grup WhatsApp Tim (H-3, H-1 & Hari H)"
-      maxWidth="max-w-2xl"
-    >
-      {loading ? (
-        <div className="py-10 flex flex-col items-center justify-center gap-2 text-sm text-slate-500">
-          <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
-          <span>Memuat konfigurasi Grup WA &amp; daftar Staff...</span>
-        </div>
-      ) : (
+  const content = loading ? (
+    <div className="py-10 flex flex-col items-center justify-center gap-2 text-sm text-slate-500">
+      <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+      <span>Memuat konfigurasi Grup WA &amp; daftar Staff...</span>
+    </div>
+  ) : (
         <div className="space-y-4">
           {/* Group Target Summary */}
           {hasGroupConfigured && partnerConfig ? (
@@ -534,7 +529,33 @@ export function EventGroupReminderModal({
             </div>
           </div>
         </div>
-      )}
+      );
+
+  if (inline) {
+    if (!isOpen) return null;
+    return (
+      <div className="bg-white rounded-xl border border-gray-200 shadow-xs p-5 sm:p-6 space-y-5">
+        <div className="pb-3.5 border-b border-gray-100">
+          <h2 className="text-base sm:text-lg font-bold text-gray-900">
+            Pengingat Grup WhatsApp Tim (H-3, H-1 &amp; Hari H)
+          </h2>
+          <p className="text-xs text-gray-500 mt-0.5">
+            Atur jadwal notifikasi otomatis dan kirim info daftar Staff bertugas ke Grup WhatsApp tim acara.
+          </p>
+        </div>
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <Modal
+      isOpen={isOpen}
+      onClose={onClose}
+      title="Pengingat Grup WhatsApp Tim (H-3, H-1 & Hari H)"
+      maxWidth="max-w-2xl"
+    >
+      {content}
     </Modal>
   );
 }

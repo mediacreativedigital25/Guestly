@@ -30,6 +30,7 @@ interface SouvenirBatchQrModalProps {
   currentOperator: string;
   isLocked?: boolean;
   onUpdated: () => void;
+  inline?: boolean;
 }
 
 type StickerPreset = 'mini_72' | 'compact_42';
@@ -98,6 +99,7 @@ export default function SouvenirBatchQrModal({
   currentOperator,
   isLocked = false,
   onUpdated,
+  inline = false,
 }: SouvenirBatchQrModalProps) {
   const [selectedItemId, setSelectedItemId] = useState<string>(
     initialItem?.id || souvenirs[0]?.id || ''
@@ -324,31 +326,32 @@ export default function SouvenirBatchQrModal({
     }
   };
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-      <div className="bg-white rounded-xl shadow-xl max-w-2xl w-full max-h-[92vh] overflow-y-auto animate-scale-in">
-        {/* Header */}
-        <div className="p-5 border-b border-gray-100 flex items-start justify-between gap-3 sticky top-0 bg-white z-10">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
-              <QrCode className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="text-base sm:text-lg font-bold text-gray-900">
-                QR Batch Souvenir &amp; Cetak Stiker Hemat Kertas
-              </h3>
-              <p className="text-xs text-gray-500">
-                Tempelkan stiker QR di fisik souvenir — 1× scan di Scanner langsung memotong stok sesuai kategori
-              </p>
-            </div>
+  const cardContent = (
+    <div className={inline ? 'bg-white rounded-xl border border-gray-200 shadow-xs w-full overflow-hidden' : 'bg-white rounded-xl shadow-xl max-w-2xl w-full max-h-[92vh] overflow-y-auto animate-scale-in'}>
+      {/* Header */}
+      <div className={`p-5 border-b border-gray-100 flex items-start justify-between gap-3 ${inline ? '' : 'sticky top-0 bg-white z-10'}`}>
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+            <QrCode className="w-5 h-5" />
           </div>
+          <div>
+            <h3 className="text-base sm:text-lg font-bold text-gray-900">
+              QR Batch Souvenir &amp; Cetak Stiker Hemat Kertas
+            </h3>
+            <p className="text-xs text-gray-500">
+              Tempelkan stiker QR di fisik souvenir — 1× scan di Scanner langsung memotong stok sesuai kategori
+            </p>
+          </div>
+        </div>
+        {!inline && (
           <button
             onClick={onClose}
             className="text-gray-400 hover:text-gray-600 p-1 rounded-md cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
-        </div>
+        )}
+      </div>
 
         <div className="p-5 space-y-5">
           {/* Category Selector if multiple souvenirs */}
@@ -671,7 +674,16 @@ export default function SouvenirBatchQrModal({
             </div>
           )}
         </div>
-      </div>
+    </div>
+  );
+
+  if (inline) {
+    return cardContent;
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+      {cardContent}
     </div>
   );
 }

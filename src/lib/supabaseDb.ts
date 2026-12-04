@@ -1,6 +1,13 @@
 import { supabase } from './supabase';
 import { EventRecord, Guest, User } from '../types';
-import { encodeCheckInStaff, decodeCheckInStaff, encodeSouvenirMeta, decodeSouvenirMeta } from './checkInUtils';
+import {
+  encodeCheckInStaff,
+  decodeCheckInStaff,
+  encodeSouvenirMeta,
+  decodeSouvenirMeta,
+  encodeGuestAddressAndAudit,
+  decodeGuestAddressAndAudit,
+} from './checkInUtils';
 
 const activeBroadcastChannels = new Map<string, ReturnType<typeof supabase.channel>>();
 const subscribedChannels = new Set<string>();
@@ -447,7 +454,11 @@ function buildGuestRowUpdates(updates: Partial<Guest>): any {
   if (updates.category !== undefined) rowUpdates.category = updates.category;
   if (updates.invitationType !== undefined) rowUpdates.qr_code = updates.invitationType || null;
   if (updates.tableNumber !== undefined) rowUpdates.seat = updates.tableNumber;
-  if (updates.pax !== undefined) rowUpdates.pax = updates.pax;
+  if (updates.actualPax !== undefined) {
+    rowUpdates.pax = Number(updates.actualPax);
+  } else if (updates.pax !== undefined) {
+    rowUpdates.pax = Number(updates.pax);
+  }
   if (updates.session !== undefined) rowUpdates.session = updates.session;
   if (updates.rsvpStatus !== undefined) rowUpdates.rsvp_status = updates.rsvpStatus;
   if (updates.attended !== undefined) rowUpdates.attended = updates.attended;
@@ -463,7 +474,27 @@ function buildGuestRowUpdates(updates: Partial<Guest>): any {
   if (updates.souvenirTakenAt !== undefined) rowUpdates.souvenir_time = updates.souvenirTakenAt ? new Date(updates.souvenirTakenAt as any).toISOString() : null;
   if (updates.wishes !== undefined) rowUpdates.wishes = updates.wishes;
   if (updates.stickerUrl !== undefined) rowUpdates.sticker_url = updates.stickerUrl;
-  if (updates.address !== undefined) rowUpdates.notes = updates.address;
+
+  if (
+    updates.address !== undefined ||
+    updates.actualPax !== undefined ||
+    updates.initialPax !== undefined ||
+    updates.paxDelta !== undefined ||
+    updates.actualSouvenirCount !== undefined ||
+    updates.checkInNotes !== undefined ||
+    updates.paxAuditLogs !== undefined
+  ) {
+    const rawAddress = updates.address;
+    const auditMeta = {
+      initialPax: updates.initialPax,
+      actualPax: updates.actualPax,
+      paxDelta: updates.paxDelta,
+      actualSouvenirCount: updates.actualSouvenirCount,
+      checkInNotes: updates.checkInNotes,
+      paxAuditLogs: updates.paxAuditLogs,
+    };
+    rowUpdates.notes = encodeGuestAddressAndAudit(rawAddress, auditMeta);
+  }
   return rowUpdates;
 }
 
@@ -542,6 +573,12 @@ function rowToGuest(row: any): Guest {
       email = '';
     }
   }
+  const { address, audit } = decodeGuestAddressAndAudit(row.notes);
+  const initialPax = audit?.initialPax ?? (row.pax ? Number(row.pax) : 1);
+  const actualPax = audit?.actualPax ?? (row.attended ? Number(row.pax || 1) : undefined);
+  const paxDelta = audit?.paxDelta ?? (actualPax !== undefined && initialPax !== undefined ? actualPax - initialPax : undefined);
+  const actualSouvenirCount = audit?.actualSouvenirCount ?? (row.souvenir_taken ? 1 : 0);
+
   return {
     id: row.id,
     eventId: row.event_id,
@@ -554,6 +591,12 @@ function rowToGuest(row: any): Guest {
     invitationType: row.invitation_type || row.qr_code || '',
     tableNumber: row.seat,
     pax: row.pax ?? 1,
+    initialPax,
+    actualPax,
+    paxDelta,
+    actualSouvenirCount,
+    paxAuditLogs: audit?.paxAuditLogs || [],
+    checkInNotes: audit?.checkInNotes || '',
     session: row.session,
     rsvpStatus: row.rsvp_status || 'pending',
     attended: Boolean(row.attended),
@@ -567,7 +610,7 @@ function rowToGuest(row: any): Guest {
     souvenirTakenBy: decodeSouvenirMeta(row.souvenir_type).souvenirTakenBy,
     wishes: row.wishes,
     stickerUrl: row.sticker_url,
-    address: row.notes,
+    address,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -604,7 +647,14 @@ function guestToRow(guest: any): any {
     souvenir_time: guest.souvenirTakenAt ? new Date(guest.souvenirTakenAt).toISOString() : null,
     wishes: guest.wishes || null,
     sticker_url: guest.stickerUrl || null,
-    notes: guest.address || null,
+    notes: encodeGuestAddressAndAudit(guest.address || guest.notes, {
+      initialPax: guest.initialPax,
+      actualPax: guest.actualPax,
+      paxDelta: guest.paxDelta,
+      actualSouvenirCount: guest.actualSouvenirCount,
+      checkInNotes: guest.checkInNotes,
+      paxAuditLogs: guest.paxAuditLogs,
+    }),
     updated_at: new Date().toISOString()
   };
 }
