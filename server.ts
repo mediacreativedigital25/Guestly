@@ -54,13 +54,33 @@ function getR2Client() {
 }
 
 function hashPassword(plain: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(plain, salt, 64).toString('hex');
-  return `scrypt:${salt}:${derived}`;
+  const saltBytes = crypto.randomBytes(16);
+  const saltHex = saltBytes.toString('hex');
+  const derivedHex = crypto.pbkdf2Sync(plain, saltBytes, 100000, 32, 'sha256').toString('hex');
+  return `pbkdf2:100000:${saltHex}:${derivedHex}`;
 }
 
 function verifyPassword(plain: string, storedHash: string): boolean {
   const parts = String(storedHash || '').split(':');
+  if (parts.length === 4 && parts[0] === 'pbkdf2') {
+    const iterations = parseInt(parts[1], 10);
+    const saltHex = parts[2];
+    const expectedHex = parts[3];
+    if (!iterations || iterations < 1000 || iterations > 1000000 || !saltHex || !expectedHex) {
+      return false;
+    }
+    try {
+      const saltBytes = Buffer.from(saltHex, 'hex');
+      const derivedBuf = crypto.pbkdf2Sync(plain, saltBytes, iterations, 32, 'sha256');
+      const expectedBuf = Buffer.from(expectedHex, 'hex');
+      return (
+        derivedBuf.length === expectedBuf.length &&
+        crypto.timingSafeEqual(derivedBuf, expectedBuf)
+      );
+    } catch {
+      return false;
+    }
+  }
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, expectedHex] = parts;
   if (!salt || !expectedHex) return false;
@@ -1006,6 +1026,9 @@ async function startServer() {
 
       if (storedHash) {
         isAuthenticated = verifyPassword(plainPassword, storedHash);
+        if (isAuthenticated && !storedHash.startsWith('pbkdf2:')) {
+          needsHashUpgrade = true;
+        }
       } else if (legacyPlain) {
         const a = Buffer.from(legacyPlain, 'utf8');
         const b = Buffer.from(plainPassword, 'utf8');

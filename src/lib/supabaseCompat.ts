@@ -1668,7 +1668,11 @@ export async function signInWithEmailAndPassword(_authObj: any, email: string, p
     body: JSON.stringify({ email, password }),
   });
 
-  const data = await res.json().catch(() => ({}));
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+  if (!data) {
+    throw new Error('Layanan login server belum merespons (HTTP ' + res.status + '). Pastikan deployment server terbaru sudah aktif.');
+  }
   if (!res.ok || !data?.success || !data?.user?.uid) {
     throw new Error(data?.error || 'Email atau password salah.');
   }
@@ -1702,7 +1706,11 @@ export async function createUserWithEmailAndPassword(authObj: any, email: string
     body: JSON.stringify({ email, password }),
   });
 
-  const data = await res.json().catch(() => ({}));
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+  if (!data) {
+    throw new Error('Layanan pendaftaran server belum merespons (HTTP ' + res.status + ').');
+  }
   if (!res.ok || !data?.success || !data?.user?.uid) {
     throw new Error(data?.error || 'Email sudah terdaftar atau gagal membuat akun.');
   }
@@ -1730,7 +1738,11 @@ export async function createAuthUserSilently(email: string, password: string): P
     body: JSON.stringify({ email, password }),
   });
 
-  const data = await res.json().catch(() => ({}));
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+  if (!data) {
+    throw new Error('Layanan pembuatan akun server belum merespons (HTTP ' + res.status + ').');
+  }
   if (!res.ok || !data?.success || !data?.uid) {
     throw new Error(data?.error || 'Gagal membuat akun user baru.');
   }
@@ -1751,7 +1763,11 @@ export async function updatePassword(user: User, newPassword: string): Promise<v
     body: JSON.stringify({ targetUid: user.uid, newPassword }),
   });
 
-  const data = await res.json().catch(() => ({}));
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+  if (!data) {
+    throw new Error('Layanan pembaruan kata sandi server belum merespons (HTTP ' + res.status + ').');
+  }
   if (!res.ok || !data?.success) {
     throw new Error(data?.error || 'Gagal memperbarui kata sandi.');
   }

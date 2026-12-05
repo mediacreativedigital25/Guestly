@@ -1,3 +1,5 @@
+import { extractSessionFromRequest } from './auth/_utils';
+
 const SUPABASE_URL = 'https://ryixdkgfunuhwxwiivyh.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_2We9njw3nI0zZqCwkYTvuA_1PargAED';
 
@@ -40,6 +42,20 @@ async function resolveGlobalFonnteToken(env: any): Promise<string> {
 export async function onRequestPost(context: any) {
   try {
     const { request, env } = context;
+    const session = await extractSessionFromRequest(request, env);
+    if (!session) {
+      return new Response(
+        JSON.stringify({
+          success: false,
+          error: 'Sesi autentikasi tidak valid. Silakan login kembali.',
+        }),
+        {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    }
+
     const { target, message, url, token, strictToken, schedule } = await request.json();
 
     const trimmedRaw = String(target || '').trim();

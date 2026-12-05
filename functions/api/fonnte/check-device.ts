@@ -1,3 +1,5 @@
+import { extractSessionFromRequest } from '../auth/_utils';
+
 const SUPABASE_URL = 'https://ryixdkgfunuhwxwiivyh.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_2We9njw3nI0zZqCwkYTvuA_1PargAED';
 
@@ -41,6 +43,19 @@ export async function onRequestPost(context: any) {
   const headers = { 'Content-Type': 'application/json' };
   try {
     const { request, env } = context;
+    const session = await extractSessionFromRequest(request, env);
+    if (!session) {
+      return new Response(
+        JSON.stringify({
+          success: false,
+          configured: false,
+          connected: false,
+          error: 'Sesi autentikasi tidak valid. Silakan login kembali.',
+        }),
+        { status: 401, headers }
+      );
+    }
+
     const body = await request.json().catch(() => ({}));
     const cleanCustom = body?.token ? String(body.token).trim() : '';
     const useGlobal = Boolean(body?.useGlobal);

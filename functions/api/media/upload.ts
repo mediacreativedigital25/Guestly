@@ -215,11 +215,11 @@ export async function onRequestPost(context: any) {
           originalName: file.name
         }
       });
-    } else {
-      const accountId = env.R2_ACCOUNT_ID || 'c6361627ef5eeb873424c706ca72c0e2';
-      const accessKeyId = env.R2_ACCESS_KEY_ID || 'e3610ce08924866d3bd8611dcdba6cdf';
-      const secretAccessKey = env.R2_SECRET_ACCESS_KEY || 'ec8dcd365af55a3f08006e72d5f3eb06dd7582ffbb22ec7943f6e15cec55bb64';
-      const bucketName = env.R2_BUCKET_NAME || 'guestly-storage';
+    } else if (env.R2_ACCOUNT_ID && env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY) {
+      const accountId = String(env.R2_ACCOUNT_ID).trim();
+      const accessKeyId = String(env.R2_ACCESS_KEY_ID).trim();
+      const secretAccessKey = String(env.R2_SECRET_ACCESS_KEY).trim();
+      const bucketName = String(env.R2_BUCKET_NAME || 'guestly-storage').trim();
       // @ts-ignore
       const arrayBuffer = await file.arrayBuffer();
       await putObjectViaR2S3Api({
@@ -231,9 +231,14 @@ export async function onRequestPost(context: any) {
         body: arrayBuffer,
         contentType: mimeType
       });
+    } else {
+      statusCode = 500;
+      errorCode = 'R2_CONFIG_MISSING';
+      throw new Error('R2 storage binding or credentials are not configured on Cloudflare Pages');
     }
 
-    const cdnDomain = (env.CDN_DOMAIN || env.R2_PUBLIC_URL || 'https://cdn.guestly.yulovi.com').replace(/\/+$/, '');
+    const reqOrigin = new URL(request.url).origin;
+    const cdnDomain = (env.CDN_DOMAIN || env.R2_PUBLIC_URL || `${reqOrigin}/api/media/r2`).replace(/\/+$/, '');
     const url = `${cdnDomain}/${fileName}`;
 
     const duration = Date.now() - startTime;

@@ -1,7 +1,9 @@
+import { extractSessionFromRequest, jsonResponse, supabaseGetSetting } from '../auth/_utils';
+
 export async function onRequest(context: any) {
-  const { request, next } = context;
+  const { request, env, next } = context;
   const url = new URL(request.url);
-  
+
   // Skip authentication for health, proxy, wa-thumbnail, and r2 public media endpoints
   if (
     url.pathname === '/api/media/health' ||
@@ -12,24 +14,36 @@ export async function onRequest(context: any) {
     return next();
   }
 
-  const xAuthToken = request.headers.get('X-Auth-Token');
-  const authHeader = request.headers.get('Authorization');
-  let rawToken = xAuthToken || '';
-  if (!rawToken && authHeader && authHeader.startsWith('Bearer ')) {
-    rawToken = authHeader.substring(7);
+  const session = await extractSessionFromRequest(request, env);
+  if (!session) {
+    return jsonResponse(
+      {
+        success: false,
+        error: { message: 'Sesi autentikasi tidak valid. Silakan login kembali.', code: 'UNAUTHORIZED' },
+      },
+      401
+    );
   }
 
-  const uid = rawToken
-    ? (rawToken.startsWith('supabase-token:') ? rawToken.replace('supabase-token:', '') : rawToken)
-    : 'admin';
+  let role = session.role || 'client';
+  let tenantId = session.uid;
+  try {
+    const metaRow = await supabaseGetSetting(env, `doc:users:${session.uid}`);
+    const meta = metaRow?.data || {};
+    if (meta.role) role = String(meta.role);
+    if (meta.partnerId) tenantId = String(meta.partnerId);
+  } catch {
+    // keep verified session claims on transient read error
+  }
 
   context.data = context.data || {};
   context.data.user = {
-    uid,
-    sub: uid,
-    role: 'superadmin',
-    tenantId: 'default'
+    uid: session.uid,
+    sub: session.uid,
+    email: session.email,
+    role,
+    tenantId,
   };
-  
+
   return next();
 }

@@ -1,3 +1,5 @@
+import { extractSessionFromRequest } from '../../auth/_utils';
+
 async function hmacSha256(key: ArrayBuffer | Uint8Array, message: string): Promise<ArrayBuffer> {
   const cryptoKey = await crypto.subtle.importKey(
     'raw',
@@ -106,10 +108,17 @@ export async function onRequestPost(context: any) {
   const { request, env } = context;
   const headers = {
     'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
   };
 
   try {
+    const session = await extractSessionFromRequest(request, env);
+    if (!session) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Unauthorized' }),
+        { status: 401, headers }
+      );
+    }
+
     const formData = await request.formData();
     const file = formData.get('file');
     const safeEventId = sanitizeSegment(String(formData.get('eventId') || ''));
@@ -154,12 +163,11 @@ export async function onRequestPost(context: any) {
           cacheControl: 'public, max-age=3600',
         },
       });
-    } else {
-      const accountId = env?.R2_ACCOUNT_ID || 'c6361627ef5eeb873424c706ca72c0e2';
-      const accessKeyId = env?.R2_ACCESS_KEY_ID || 'e3610ce08924866d3bd8611dcdba6cdf';
-      const secretAccessKey =
-        env?.R2_SECRET_ACCESS_KEY || 'ec8dcd365af55a3f08006e72d5f3eb06dd7582ffbb22ec7943f6e15cec55bb64';
-      const bucketName = env?.R2_BUCKET_NAME || 'guestly-storage';
+    } else if (env?.R2_ACCOUNT_ID && env?.R2_ACCESS_KEY_ID && env?.R2_SECRET_ACCESS_KEY) {
+      const accountId = String(env.R2_ACCOUNT_ID).trim();
+      const accessKeyId = String(env.R2_ACCESS_KEY_ID).trim();
+      const secretAccessKey = String(env.R2_SECRET_ACCESS_KEY).trim();
+      const bucketName = String(env.R2_BUCKET_NAME || 'guestly-storage').trim();
 
       await putObjectViaR2S3Api({
         accountId,
@@ -170,9 +178,20 @@ export async function onRequestPost(context: any) {
         body: arrayBuffer,
         contentType,
       });
+    } else {
+      const origin = new URL(request.url).origin.replace(/\/+$/, '');
+      return new Response(
+        JSON.stringify({
+          success: true,
+          key,
+          url: `${origin}/api/og/einvite/${safeEventId}/${safeTicketCode}.jpg`,
+        }),
+        { status: 200, headers }
+      );
     }
 
-    const cdnDomain = (env?.CDN_DOMAIN || env?.R2_PUBLIC_URL || 'https://cdn.guestly.yulovi.com').replace(
+    const reqOrigin = new URL(request.url).origin.replace(/\/+$/, '');
+    const cdnDomain = (env?.CDN_DOMAIN || env?.R2_PUBLIC_URL || `${reqOrigin}/api/media/r2`).replace(
       /\/+$/,
       ''
     );
