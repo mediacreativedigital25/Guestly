@@ -63,7 +63,9 @@ export default function App() {
             <Route path="events" element={<EventsList />} />
             <Route path="events/add" element={<EventsList />} />
             <Route path="events/:eventId/edit" element={<EventsList />} />
+            <Route path="events/:eventId/info" element={<EventsList />} />
             <Route path="events/:eventId/tables" element={<EventsList />} />
+            <Route path="events/:eventId/rsvp-theme" element={<EventsList />} />
             <Route path="events/:eventId/send-access" element={<SendClientAccess />} />
             <Route path="events/:eventId/send-invitations" element={<SendInvitations />} />
             <Route path="events/:eventId" element={<EventDetails />} />

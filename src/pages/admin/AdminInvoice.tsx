@@ -562,7 +562,7 @@ export default function AdminInvoice() {
                 </thead>
                 <tbody className="bg-white divide-y divide-gray-200">
                   {paginatedInvoices.map((inv, index) => {
-                    const vendorInfo = (inv.userId && vendorById[inv.userId]) || { name: inv.userName || inv.userId || 'Guestly Partner' };
+                    const vendorInfo: any = (inv.userId && vendorById[inv.userId]) || { name: inv.userName || inv.userId || 'Guestly Partner' };
                     const isConsolidatedChild = consolidatedChildIds.has(inv.id);
                     const isUnpaid = inv.status === 'pending' || inv.status === 'pending_verification';
                     const daysOld = inv.createdAt?.toMillis

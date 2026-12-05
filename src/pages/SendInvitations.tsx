@@ -43,7 +43,7 @@ import {
   serverTimestamp,
   updateDoc,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { db, auth } from '../lib/firebase';
 import { useAuth } from '../AuthContext';
 import {
   EventRecord,
@@ -758,8 +758,29 @@ export default function SendInvitations() {
       formData.append('eventId', eventId);
       formData.append('ticketCode', guest.ticketCode);
 
+      let idToken = '';
+      try {
+        if (auth.currentUser) {
+          idToken = (await auth.currentUser.getIdToken()) || '';
+        }
+      } catch {
+        // ignore
+      }
+
+      const uploadHeaders: Record<string, string> = {
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      if (idToken) {
+        uploadHeaders['X-Auth-Token'] = idToken;
+        if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.run.app')) {
+          uploadHeaders['Authorization'] = `Bearer ${idToken}`;
+        }
+      }
+
       const uploadRes = await fetch('/api/og/einvite/upload', {
         method: 'POST',
+        credentials: 'include',
+        headers: uploadHeaders,
         body: formData,
       });
 
@@ -1250,13 +1271,6 @@ export default function SendInvitations() {
       <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
         <div className="p-3.5 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex items-start gap-3 min-w-0">
-            <Link
-              to={`/auth/login/events/${eventId}`}
-              className="mt-0.5 p-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 hover:text-slate-900 transition-colors shrink-0"
-              title="Kembali ke Detail Acara"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </Link>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-base sm:text-lg font-bold text-slate-900 truncate">

@@ -17,6 +17,15 @@ const hydratedEvents = new Set<string>();
 const hydratingNow = new Set<string>();
 const confirmedEmptyOnServer = new Set<string>();
 
+function isEventForceOffline(eventId: string): boolean {
+  if (!eventId || typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(`guestly_force_offline_${eventId}`) === 'true';
+  } catch {
+    return false;
+  }
+}
+
 export interface GuestSouvenirRecord {
   guestId: string;
   guestName?: string;
@@ -333,6 +342,7 @@ export const souvenirStorage = {
 
   hydrateFromSupabase(eventId: string, force = false) {
     if (!eventId) return;
+    if (isEventForceOffline(eventId) || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
     if (!force && hydratedEvents.has(eventId)) return;
     if (hydratingNow.has(eventId)) return;
     hydratedEvents.add(eventId);
@@ -634,7 +644,7 @@ export const souvenirStorage = {
     map[guestId] = fullRecord;
     const key = `${SOUVENIR_GUESTS_KEY_PREFIX}${eventId}`;
     localStorage.setItem(key, JSON.stringify(map));
-    if (typeof navigator === 'undefined' || navigator.onLine) {
+    if (!isEventForceOffline(eventId) && (typeof navigator === 'undefined' || navigator.onLine)) {
       mergeAndPersistGuestTake(eventId, guestId, fullRecord);
     }
   },
@@ -645,7 +655,7 @@ export const souvenirStorage = {
     delete map[guestId];
     const key = `${SOUVENIR_GUESTS_KEY_PREFIX}${eventId}`;
     localStorage.setItem(key, JSON.stringify(map));
-    if (typeof navigator === 'undefined' || navigator.onLine) {
+    if (!isEventForceOffline(eventId) && (typeof navigator === 'undefined' || navigator.onLine)) {
       mergeAndPersistGuestTake(eventId, guestId, null);
     }
   },
@@ -674,10 +684,44 @@ export const souvenirStorage = {
     }
   },
 
+  async syncOfflineSouvenirRemovalToSupabase(eventId: string, guestId: string): Promise<void> {
+    if (!eventId || !guestId) return;
+    await mergeAndPersistGuestTake(eventId, guestId, null);
+  },
+
   mergeGuestsWithSouvenirs(eventId: string, guests: Guest[]): Guest[] {
     if (!eventId || !guests) return [];
     const map = this.getGuestMap(eventId);
+    const clearedIds = new Set<string>();
+    try {
+      const rawQueue = typeof window !== 'undefined' ? localStorage.getItem(`guestly_sync_queue_${eventId}`) : null;
+      if (rawQueue) {
+        const parsedQueue = JSON.parse(rawQueue);
+        if (Array.isArray(parsedQueue)) {
+          for (const q of parsedQueue) {
+            if (q && q.souvenirCleared && !q.souvenirGiven && q.guestId) {
+              clearedIds.add(q.guestId);
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
     return guests.map(g => {
+      if (g.id && clearedIds.has(g.id)) {
+        return {
+          ...g,
+          souvenirTaken: false,
+          souvenirTakenAt: undefined,
+          souvenirId: undefined,
+          souvenirName: undefined,
+          souvenirTakenBy: undefined,
+          souvenirQuantity: 0,
+          actualSouvenirCount: 0,
+        };
+      }
       const local = g.id ? map[g.id] : null;
       if (local || g.souvenirTaken) {
         return {
@@ -687,7 +731,7 @@ export const souvenirStorage = {
           souvenirId: g.souvenirId || local?.souvenirId,
           souvenirName: g.souvenirName || local?.souvenirName,
           souvenirTakenBy: g.souvenirTakenBy || local?.takenBy,
-          souvenirQuantity: g.souvenirQuantity || 1
+          souvenirQuantity: Math.max(1, Number(g.actualSouvenirCount ?? g.souvenirQuantity ?? 1))
         };
       }
       return g;
@@ -759,12 +803,14 @@ export const souvenirStorage = {
     // Always recalculate distributed count from authoritative guests list + active direct QR batch scans
     const totalTakenGuests = guests.filter(g => !!g.souvenirTaken);
     const activeBatchScans = this.getActiveBatchScans(eventId);
+    const sumGuestSouvenirQty = (list: Guest[]) =>
+      list.reduce((sum, g) => sum + Math.max(1, Number(g.actualSouvenirCount ?? g.souvenirQuantity ?? 1)), 0);
 
     // If only one souvenir item, map all taken guests & batch scans to it
     if (items.length === 1) {
       const directCount = activeBatchScans.length;
       items[0].directQrOutCount = directCount;
-      items[0].totalDistributed = totalTakenGuests.length + directCount;
+      items[0].totalDistributed = sumGuestSouvenirQty(totalTakenGuests) + directCount;
       items[0].remainingStock = Math.max(0, items[0].initialStock - items[0].totalDistributed);
       if (items[0].physicalStockAudit === undefined) {
         items[0].physicalStockAudit = items[0].remainingStock;
@@ -782,7 +828,7 @@ export const souvenirStorage = {
             bs.souvenirName === item.name
         );
         item.directQrOutCount = batchScansForThisItem.length;
-        item.totalDistributed = takenForThisItem.length + batchScansForThisItem.length;
+        item.totalDistributed = sumGuestSouvenirQty(takenForThisItem) + batchScansForThisItem.length;
         item.remainingStock = Math.max(0, item.initialStock - item.totalDistributed);
         if (item.physicalStockAudit === undefined) {
           item.physicalStockAudit = item.remainingStock;
@@ -842,7 +888,7 @@ export const souvenirStorage = {
     const key = `${SOUVENIR_LOGS_KEY_PREFIX}${eventId}`;
     localStorage.setItem(key, JSON.stringify(updated));
     window.dispatchEvent(new CustomEvent('guestly_souvenir_logs_changed', { detail: { eventId, logs: updated } }));
-    if (typeof navigator === 'undefined' || navigator.onLine) {
+    if (!isEventForceOffline(eventId) && (typeof navigator === 'undefined' || navigator.onLine)) {
       mergeAndPersistLog(eventId, newEntry);
     }
   },

@@ -2,31 +2,47 @@ import express from "express";
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
+import dns from "dns";
+import net from "net";
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 import cron from "node-cron";
 import multer from "multer";
 import { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import { createClient } from "@supabase/supabase-js";
 import sharp from "sharp";
 import QRCode from "qrcode";
-import { supabase } from "./src/lib/supabase.ts";
+import { SUPABASE_URL, supabase as anonSupabase } from "./src/lib/supabase.ts";
 
 dotenv.config();
+
+const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const supabase = serviceRoleKey
+  ? createClient(SUPABASE_URL, serviceRoleKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    })
+  : anonSupabase;
 
 const uploadsBaseDir = path.join(process.cwd(), 'uploads');
 if (!fs.existsSync(uploadsBaseDir)) {
   fs.mkdirSync(uploadsBaseDir, { recursive: true });
 }
 
-// Cloudflare R2 Credentials
-const r2AccountId = process.env.R2_ACCOUNT_ID || 'c6361627ef5eeb873424c706ca72c0e2';
-const r2AccessKeyId = process.env.R2_ACCESS_KEY_ID || 'e3610ce08924866d3bd8611dcdba6cdf';
-const r2SecretAccessKey = process.env.R2_SECRET_ACCESS_KEY || 'ec8dcd365af55a3f08006e72d5f3eb06dd7582ffbb22ec7943f6e15cec55bb64';
-const r2BucketName = process.env.R2_BUCKET_NAME || 'guestly-storage';
-const r2PublicUrl = process.env.R2_PUBLIC_URL || 'https://cdn.guestly.yulovi.com';
+// Ephemeral HMAC key fallback when SESSION_SECRET env var is unset
+const sessionSecret =
+  (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+const SESSION_COOKIE_NAME = 'guestly_session';
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+// Cloudflare R2 Credentials (strictly from environment variables)
+const r2AccountId = (process.env.R2_ACCOUNT_ID || '').trim();
+const r2AccessKeyId = (process.env.R2_ACCESS_KEY_ID || '').trim();
+const r2SecretAccessKey = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
+const r2BucketName = (process.env.R2_BUCKET_NAME || 'guestly-storage').trim();
+const r2PublicUrl = (process.env.R2_PUBLIC_URL || process.env.CDN_DOMAIN || '').trim().replace(/\/+$/, '');
 
 function getR2Client() {
-  if (!r2SecretAccessKey) return null;
+  if (!r2AccountId || !r2AccessKeyId || !r2SecretAccessKey) return null;
   return new S3Client({
     region: 'auto',
     endpoint: `https://${r2AccountId}.r2.cloudflarestorage.com`,
@@ -35,6 +51,257 @@ function getR2Client() {
       secretAccessKey: r2SecretAccessKey,
     },
   });
+}
+
+function hashPassword(plain: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(plain, salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifyPassword(plain: string, storedHash: string): boolean {
+  const parts = String(storedHash || '').split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derivedBuf = crypto.scryptSync(plain, salt, 64);
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    return (
+      derivedBuf.length === expectedBuf.length &&
+      crypto.timingSafeEqual(derivedBuf, expectedBuf)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeUserMeta(meta: any): any {
+  if (!meta || typeof meta !== 'object') return meta;
+  const copy = { ...meta };
+  delete copy._password;
+  delete copy._passwordHash;
+  delete copy.password;
+  return copy;
+}
+
+interface SessionPayload {
+  uid: string;
+  email: string;
+  role: string;
+  iat: number;
+  exp: number;
+}
+
+function signAuthToken(payload: { uid: string; email: string; role: string }): string {
+  const now = Date.now();
+  const fullPayload: SessionPayload = {
+    uid: payload.uid,
+    email: payload.email,
+    role: payload.role,
+    iat: now,
+    exp: now + SESSION_TTL_MS,
+  };
+  const bodyB64 = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', sessionSecret)
+    .update(bodyB64)
+    .digest('base64url');
+  return `${bodyB64}.${sigB64}`;
+}
+
+function verifyAuthToken(token: string): SessionPayload | null {
+  const raw = String(token || '').trim();
+  const dotIdx = raw.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const bodyB64 = raw.slice(0, dotIdx);
+  const sigB64 = raw.slice(dotIdx + 1);
+  if (!bodyB64 || !sigB64) return null;
+
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', sessionSecret)
+      .update(bodyB64)
+      .digest('base64url');
+    const a = Buffer.from(sigB64);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8'));
+    if (!parsed?.uid || typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) {
+      return null;
+    }
+    return parsed as SessionPayload;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(req: express.Request): Record<string, string> {
+  const header = String(req.headers.cookie || '');
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
+function buildSessionCookie(req: express.Request, value: string, maxAgeSec: number): string {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '').toLowerCase();
+  const isHttps = proto.includes('https') || req.secure;
+  const encoded = encodeURIComponent(value);
+  if (isHttps) {
+    return `${SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; Max-Age=${maxAgeSec}; SameSite=None; Secure; Partitioned`;
+  }
+  return `${SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; Max-Age=${maxAgeSec}; SameSite=Lax`;
+}
+
+function extractSessionFromRequest(req: express.Request): SessionPayload | null {
+  const xAuth = String(req.headers['x-auth-token'] || '').trim();
+  const authHdr = String(req.headers.authorization || '').trim();
+  const bearer = authHdr.toLowerCase().startsWith('bearer ') ? authHdr.slice(7).trim() : '';
+
+  for (const candidate of [xAuth, bearer]) {
+    if (candidate) {
+      const verified = verifyAuthToken(candidate);
+      if (verified) return verified;
+    }
+  }
+
+  const cookies = parseCookies(req);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+    if (isMutating) {
+      const origin = String(req.headers.origin || '').trim();
+      const host = String(req.get('host') || '').trim();
+      const hasCustomHeader = Boolean(req.headers['x-requested-with'] || req.headers['x-auth-token']);
+      let sameHostOrigin = true;
+      if (origin && host) {
+        try {
+          sameHostOrigin = new URL(origin).host === host;
+        } catch {
+          sameHostOrigin = false;
+        }
+      }
+      if (!sameHostOrigin && !hasCustomHeader) {
+        return null;
+      }
+    }
+    return verifyAuthToken(cookieToken);
+  }
+  return null;
+}
+
+function requireAuthenticatedUser(req: express.Request, res: express.Response): SessionPayload | null {
+  const session = extractSessionFromRequest(req);
+  if (!session) {
+    res.status(401).json({
+      success: false,
+      error: { message: 'Sesi autentikasi tidak valid atau telah berakhir. Silakan login kembali.' },
+    });
+    return null;
+  }
+  return session;
+}
+
+function isDisallowedIpAddress(ip: string): boolean {
+  const clean = ip.replace(/^::ffff:/i, '').trim();
+  const family = net.isIP(clean);
+  if (family === 4) {
+    const octets = clean.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((n) => isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (family === 6) {
+    const lower = clean.toLowerCase();
+    if (lower === '::' || lower === '::1') return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
+    if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+async function isSafePublicHttpUrl(rawUrl: string): Promise<boolean> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return false;
+  }
+  if (net.isIP(host)) {
+    return !isDisallowedIpAddress(host);
+  }
+  try {
+    const records = await dns.promises.lookup(host, { all: true });
+    if (!records || records.length === 0) return false;
+    return records.every((r) => !isDisallowedIpAddress(r.address));
+  } catch {
+    return false;
+  }
+}
+
+async function safeExternalFetch(rawUrl: string, maxRedirects = 3): Promise<Response | null> {
+  let currentUrl = rawUrl;
+  for (let i = 0; i <= maxRedirects; i++) {
+    const safe = await isSafePublicHttpUrl(currentUrl);
+    if (!safe) return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const resp = await fetch(currentUrl, {
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          Accept: 'image/*,*/*;q=0.8',
+        },
+      });
+      clearTimeout(timer);
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location');
+        if (!location) return null;
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      return resp;
+    } catch {
+      clearTimeout(timer);
+      return null;
+    }
+  }
+  return null;
 }
 
 const storage = multer.diskStorage({
@@ -287,7 +554,17 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
-  app.post('/api/trigger-notifications', async (_req, res) => {
+  app.post('/api/trigger-notifications', async (req, res) => {
+    const cronSecret = (process.env.CRON_SECRET || '').trim();
+    const hdrSecret = String(req.headers['x-cron-secret'] || '').trim();
+    const hasValidCronSecret = Boolean(cronSecret && hdrSecret && hdrSecret === cronSecret);
+    if (!hasValidCronSecret) {
+      const session = requireAuthenticatedUser(req, res);
+      if (!session) return;
+      if (!['superadmin', 'owner', 'partner'].includes(session.role)) {
+        return res.status(403).json({ error: 'Tidak memiliki izin menjalankan pemicu notifikasi.' });
+      }
+    }
     try {
       let totalSentCount = 0;
       const logs: string[] = [];
@@ -351,6 +628,8 @@ async function startServer() {
 
   // Check Fonnte device connection status safely from server-side
   app.post('/api/fonnte/check-device', async (req, res) => {
+    const session = requireAuthenticatedUser(req, res);
+    if (!session) return;
     try {
       const { token: customToken, useGlobal } = req.body || {};
       const cleanCustom = customToken ? String(customToken).trim() : '';
@@ -416,6 +695,8 @@ async function startServer() {
 
   // Fetch WhatsApp group list from Fonnte safely from server-side
   app.post('/api/fonnte/groups', async (req, res) => {
+    const session = requireAuthenticatedUser(req, res);
+    if (!session) return;
     try {
       const { token: customToken, useGlobal, refresh } = req.body || {};
       const cleanCustom = customToken ? String(customToken).trim() : '';
@@ -481,6 +762,8 @@ async function startServer() {
 
   // Proxy endpoint for sending WhatsApp messages via Fonnte securely
   app.post('/api/send-whatsapp', async (req, res) => {
+    const session = requireAuthenticatedUser(req, res);
+    if (!session) return;
     try {
       const { target, message, url, token: customToken, strictToken, schedule } = req.body;
       const normalizedTarget = normalizePhoneTarget(target);
@@ -686,6 +969,355 @@ async function startServer() {
 
     return null;
   }
+
+  function generateUserId(): string {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    let id = '';
+    const bytes = crypto.randomBytes(20);
+    for (let i = 0; i < 20; i++) {
+      id += chars.charAt(bytes[i] % chars.length);
+    }
+    return id;
+  }
+
+  // Server-side Auth & Password Hashing (scrypt + signed session token / HttpOnly cookie)
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const { email, password } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const plainPassword = String(password || '');
+      if (!cleanEmail || !plainPassword) {
+        return res.status(400).json({ success: false, error: 'Email dan password wajib diisi.' });
+      }
+
+      const found = await findUserForPasswordReset(cleanEmail);
+      if (!found) {
+        return res.status(401).json({
+          success: false,
+          error: 'Akun dengan email tersebut tidak ditemukan.',
+        });
+      }
+
+      const storedHash = typeof found.meta?._passwordHash === 'string' ? found.meta._passwordHash : '';
+      const legacyPlain = typeof found.meta?._password === 'string' ? found.meta._password : '';
+
+      let isAuthenticated = false;
+      let needsHashUpgrade = false;
+
+      if (storedHash) {
+        isAuthenticated = verifyPassword(plainPassword, storedHash);
+      } else if (legacyPlain) {
+        const a = Buffer.from(legacyPlain, 'utf8');
+        const b = Buffer.from(plainPassword, 'utf8');
+        isAuthenticated = a.length === b.length && crypto.timingSafeEqual(a, b);
+        if (isAuthenticated) {
+          needsHashUpgrade = true;
+        }
+      } else {
+        return res.status(401).json({
+          success: false,
+          error: 'Kata sandi akun belum disetel. Gunakan menu Lupa Kata Sandi atau hubungi Admin.',
+        });
+      }
+
+      if (!isAuthenticated) {
+        return res.status(401).json({
+          success: false,
+          error: 'Password yang Anda masukkan salah.',
+        });
+      }
+
+      if (needsHashUpgrade) {
+        const upgradedMeta = { ...(found.meta || {}) };
+        upgradedMeta._passwordHash = hashPassword(plainPassword);
+        delete upgradedMeta._password;
+        delete upgradedMeta.password;
+        upgradedMeta.updatedAt = new Date().toISOString();
+        await supabase.from('settings').upsert(
+          {
+            id: `doc:users:${found.id}`,
+            data: upgradedMeta,
+            updated_at: upgradedMeta.updatedAt,
+          },
+          { onConflict: 'id' }
+        );
+      }
+
+      const token = signAuthToken({
+        uid: found.id,
+        email: found.email,
+        role: found.role || 'client',
+      });
+      res.setHeader('Set-Cookie', buildSessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000)));
+      return res.json({
+        success: true,
+        token,
+        user: {
+          uid: found.id,
+          email: found.email,
+          displayName: found.name,
+          role: found.role || 'client',
+        },
+      });
+    } catch (error: any) {
+      console.error('Error in /api/auth/login:', error);
+      return res.status(500).json({ success: false, error: 'Gagal memproses login.' });
+    }
+  });
+
+  app.post('/api/auth/register', async (req, res) => {
+    try {
+      const { email, password, name } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const plainPassword = String(password || '');
+      if (!cleanEmail || !plainPassword) {
+        return res.status(400).json({ success: false, error: 'Email dan password wajib diisi.' });
+      }
+      if (plainPassword.length < 6) {
+        return res.status(400).json({ success: false, error: 'Password minimal 6 karakter.' });
+      }
+
+      const existing = await findUserForPasswordReset(cleanEmail);
+      if (existing) {
+        return res.status(409).json({
+          success: false,
+          error: 'Email sudah terdaftar. Silakan gunakan email lain atau login.',
+        });
+      }
+
+      const uid = generateUserId();
+      const role = cleanEmail === '64.iklas@gmail.com' ? 'superadmin' : 'client';
+      const displayName = String(name || cleanEmail.split('@')[0] || 'User').trim();
+      const nowIso = new Date().toISOString();
+      const passwordHash = hashPassword(plainPassword);
+
+      await supabase.from('users').upsert(
+        {
+          id: uid,
+          email: cleanEmail,
+          name: displayName,
+          role,
+          updated_at: nowIso,
+        },
+        { onConflict: 'id' }
+      );
+
+      await supabase.from('settings').upsert(
+        {
+          id: `doc:users:${uid}`,
+          data: {
+            id: uid,
+            uid,
+            email: cleanEmail,
+            name: displayName,
+            role,
+            _passwordHash: passwordHash,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          updated_at: nowIso,
+        },
+        { onConflict: 'id' }
+      );
+
+      const token = signAuthToken({ uid, email: cleanEmail, role });
+      res.setHeader('Set-Cookie', buildSessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000)));
+      return res.json({
+        success: true,
+        token,
+        user: { uid, email: cleanEmail, displayName, role },
+      });
+    } catch (error: any) {
+      console.error('Error in /api/auth/register:', error);
+      return res.status(500).json({ success: false, error: 'Gagal mendaftarkan akun.' });
+    }
+  });
+
+  app.post('/api/auth/create-user', async (req, res) => {
+    const session = requireAuthenticatedUser(req, res);
+    if (!session) return;
+
+    const allowedCreators = ['superadmin', 'owner', 'partner', 'admin', 'client'];
+    if (!allowedCreators.includes(session.role)) {
+      return res.status(403).json({ success: false, error: 'Anda tidak memiliki izin membuat akun baru.' });
+    }
+
+    try {
+      const { email, password } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const plainPassword = String(password || '');
+      if (!cleanEmail || !plainPassword) {
+        return res.status(400).json({ success: false, error: 'Email dan password wajib diisi.' });
+      }
+      if (plainPassword.length < 6) {
+        return res.status(400).json({ success: false, error: 'Password minimal 6 karakter.' });
+      }
+
+      const existing = await findUserForPasswordReset(cleanEmail);
+      if (existing) {
+        return res.json({ success: true, uid: existing.id, email: existing.email, existed: true });
+      }
+
+      const uid = generateUserId();
+      const nowIso = new Date().toISOString();
+      const displayName = cleanEmail.split('@')[0] || 'User';
+      const passwordHash = hashPassword(plainPassword);
+
+      await supabase.from('users').upsert(
+        {
+          id: uid,
+          email: cleanEmail,
+          name: displayName,
+          role: 'client',
+          updated_at: nowIso,
+        },
+        { onConflict: 'id' }
+      );
+
+      await supabase.from('settings').upsert(
+        {
+          id: `doc:users:${uid}`,
+          data: {
+            id: uid,
+            uid,
+            email: cleanEmail,
+            name: displayName,
+            role: 'client',
+            _passwordHash: passwordHash,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          updated_at: nowIso,
+        },
+        { onConflict: 'id' }
+      );
+
+      return res.json({ success: true, uid, email: cleanEmail });
+    } catch (error: any) {
+      console.error('Error in /api/auth/create-user:', error);
+      return res.status(500).json({ success: false, error: 'Gagal membuat akun baru.' });
+    }
+  });
+
+  app.post('/api/auth/change-password', async (req, res) => {
+    const session = requireAuthenticatedUser(req, res);
+    if (!session) return;
+
+    try {
+      const { targetUid, newPassword } = req.body || {};
+      const resolvedUid = String(targetUid || session.uid).trim();
+      const cleanPassword = String(newPassword || '');
+      if (cleanPassword.length < 6) {
+        return res.status(400).json({ success: false, error: 'Password baru minimal 6 karakter.' });
+      }
+
+      const isSelf = resolvedUid === session.uid;
+      const canManageOthers = ['superadmin', 'owner', 'partner', 'admin'].includes(session.role);
+      if (!isSelf && !canManageOthers) {
+        return res.status(403).json({ success: false, error: 'Anda tidak memiliki izin mengubah password pengguna lain.' });
+      }
+
+      const userDocId = `doc:users:${resolvedUid}`;
+      const { data: metaRow } = await supabase
+        .from('settings')
+        .select('data')
+        .eq('id', userDocId)
+        .maybeSingle();
+
+      if (!isSelf && session.role !== 'superadmin') {
+        const { data: callerMetaRow } = await supabase
+          .from('settings')
+          .select('data')
+          .eq('id', `doc:users:${session.uid}`)
+          .maybeSingle();
+        const callerPartnerId = callerMetaRow?.data?.partnerId || session.uid;
+        const targetPartnerId = metaRow?.data?.partnerId;
+        if (targetPartnerId && targetPartnerId !== callerPartnerId) {
+          return res.status(403).json({ success: false, error: 'Pengguna tidak berada di bawah bisnis Anda.' });
+        }
+      }
+
+      const nextMeta: Record<string, any> = {
+        ...(metaRow?.data || {}),
+        _passwordHash: hashPassword(cleanPassword),
+        updatedAt: new Date().toISOString(),
+      };
+      delete nextMeta._password;
+      delete nextMeta.password;
+
+      const { error } = await supabase.from('settings').upsert(
+        {
+          id: userDocId,
+          data: nextMeta,
+          updated_at: nextMeta.updatedAt,
+        },
+        { onConflict: 'id' }
+      );
+      if (error) throw error;
+
+      return res.json({ success: true });
+    } catch (error: any) {
+      console.error('Error in /api/auth/change-password:', error);
+      return res.status(500).json({ success: false, error: 'Gagal memperbarui kata sandi.' });
+    }
+  });
+
+  app.get('/api/auth/session', async (req, res) => {
+    const session = extractSessionFromRequest(req);
+    if (!session) {
+      return res.status(401).json({ success: false, authenticated: false });
+    }
+
+    try {
+      const [{ data: userRow }, { data: metaRow }] = await Promise.all([
+        supabase.from('users').select('id, email, name, role').eq('id', session.uid).maybeSingle(),
+        supabase.from('settings').select('data').eq('id', `doc:users:${session.uid}`).maybeSingle(),
+      ]);
+
+      const meta = metaRow?.data || {};
+      const role = meta.role || userRow?.role || session.role || 'client';
+      const isUnlimited = role === 'superadmin' || role === 'greeting' || meta.staffType === 'greeting';
+      if (!isUnlimited && meta.sessionRevoked) {
+        res.setHeader('Set-Cookie', buildSessionCookie(req, '', 0));
+        return res.status(401).json({ success: false, authenticated: false, revoked: true });
+      }
+
+      const refreshedToken = signAuthToken({
+        uid: session.uid,
+        email: meta.email || userRow?.email || session.email,
+        role,
+      });
+
+      return res.json({
+        success: true,
+        authenticated: true,
+        token: refreshedToken,
+        user: {
+          uid: session.uid,
+          email: meta.email || userRow?.email || session.email,
+          displayName: meta.name || userRow?.name || 'User',
+          role,
+        },
+      });
+    } catch {
+      return res.json({
+        success: true,
+        authenticated: true,
+        token: signAuthToken({ uid: session.uid, email: session.email, role: session.role }),
+        user: {
+          uid: session.uid,
+          email: session.email,
+          displayName: session.email,
+          role: session.role,
+        },
+      });
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    res.setHeader('Set-Cookie', buildSessionCookie(req, '', 0));
+    return res.json({ success: true });
+  });
 
   app.post('/api/auth/forgot-password/request', async (req, res) => {
     try {
@@ -959,12 +1591,12 @@ Jika Anda tidak merasa meminta reset kata sandi, abaikan pesan ini — kata sand
         .eq('id', userDocId)
         .maybeSingle();
 
-      const updatedUserMeta = {
+      const updatedUserMeta: Record<string, any> = {
         ...(latestUserMetaRow?.data || user.meta || {}),
         id: user.id,
         email: user.email,
         name: user.name,
-        _password: cleanPassword,
+        _passwordHash: hashPassword(cleanPassword),
         activeDevices: [],
         activeDeviceId: null,
         activeDeviceName: null,
@@ -972,6 +1604,8 @@ Jika Anda tidak merasa meminta reset kata sandi, abaikan pesan ini — kata sand
         passwordResetAt: nowIso,
         updatedAt: nowIso,
       };
+      delete updatedUserMeta._password;
+      delete updatedUserMeta.password;
 
       const { error: updateErr } = await supabase.from('settings').upsert(
         {
@@ -1083,15 +1717,20 @@ Smart Digital Guestbook & Event Management`;
     return 'image/jpeg';
   }
 
-  async function resolveMediaBuffer(rawInput: string): Promise<{ buffer: Buffer; contentType: string } | null> {
+  async function resolveMediaBuffer(
+    rawInput: string,
+    allowExternalHttp = true
+  ): Promise<{ buffer: Buffer; contentType: string } | null> {
     const input = String(rawInput || '').trim();
-    if (!input) return null;
+    if (!input || input.includes('\0')) return null;
 
     let candidateKey = '';
     if (input.startsWith('/api/media/r2/')) {
       candidateKey = decodeURIComponent(input.replace(/^\/api\/media\/r2\/+/, '').split('?')[0]);
     } else if (input.startsWith('/uploads/')) {
       candidateKey = decodeURIComponent(input.replace(/^\/uploads\/+/, '').split('?')[0]);
+    } else if (r2PublicUrl && input.toLowerCase().startsWith(`${r2PublicUrl.toLowerCase()}/`)) {
+      candidateKey = decodeURIComponent(input.slice(r2PublicUrl.length).replace(/^\/+/, '').split('?')[0]);
     } else if (/^https?:\/\/cdn\.guestly\.yulovi\.com\/+/i.test(input)) {
       candidateKey = decodeURIComponent(
         input.replace(/^https?:\/\/cdn\.guestly\.yulovi\.com\/+/i, '').split('?')[0]
@@ -1111,6 +1750,10 @@ Smart Digital Guestbook & Event Management`;
       }
     }
 
+    if (candidateKey.includes('..') || candidateKey.includes('\0') || /^https?:\/\//i.test(candidateKey)) {
+      candidateKey = '';
+    }
+
     const isRasterImageType = (ct: string) =>
       /^image\/(png|jpe?g|webp|gif)$/i.test(ct.split(';')[0].trim());
 
@@ -1127,9 +1770,9 @@ Smart Digital Guestbook & Event Management`;
       return true;
     };
 
+    const uploadsResolvedBase = path.resolve(uploadsBaseDir);
     if (candidateKey) {
       const baseName = path.basename(candidateKey);
-      const uploadsResolvedBase = path.resolve(uploadsBaseDir);
       const localPaths = [
         path.resolve(uploadsResolvedBase, candidateKey),
         path.resolve(uploadsResolvedBase, baseName),
@@ -1165,7 +1808,10 @@ Smart Digital Guestbook & Event Management`;
               const contentType = r2Obj.ContentType || guessMimeType(k);
               if (await verifyBufferUsable(buf, contentType)) {
                 try {
-                  fs.writeFileSync(path.join(uploadsBaseDir, baseName), buf);
+                  const cacheFilePath = path.resolve(uploadsResolvedBase, baseName);
+                  if (cacheFilePath.startsWith(uploadsResolvedBase + path.sep)) {
+                    fs.writeFileSync(cacheFilePath, buf);
+                  }
                 } catch {
                   // ignore cache write error
                 }
@@ -1179,31 +1825,34 @@ Smart Digital Guestbook & Event Management`;
       }
     }
 
-    if (input.startsWith('http://') || input.startsWith('https://')) {
-      const response = await fetch(input, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          Accept: 'image/*,*/*;q=0.8',
-        },
-      });
-      if (response.ok) {
-        const contentType = response.headers.get('content-type') || guessMimeType(input);
-        if (!contentType.includes('text/html')) {
+    if (allowExternalHttp && (input.startsWith('http://') || input.startsWith('https://'))) {
+      const response = await safeExternalFetch(input);
+      if (response && response.ok) {
+        const contentLength = Number(response.headers.get('content-length') || '0');
+        if (contentLength > 15 * 1024 * 1024) {
+          return null;
+        }
+        const contentType = (response.headers.get('content-type') || guessMimeType(input)).split(';')[0].trim().toLowerCase();
+        if (contentType.startsWith('image/') && !contentType.includes('html')) {
           const arrayBuffer = await response.arrayBuffer();
-          const buf = Buffer.from(arrayBuffer);
-          if (await verifyBufferUsable(buf, contentType)) {
-            if (candidateKey) {
-              try {
-                fs.writeFileSync(path.join(uploadsBaseDir, path.basename(candidateKey)), buf);
-              } catch {
-                // ignore cache write error
+          if (arrayBuffer.byteLength <= 15 * 1024 * 1024) {
+            const buf = Buffer.from(arrayBuffer);
+            if (await verifyBufferUsable(buf, contentType)) {
+              if (candidateKey) {
+                try {
+                  const cacheFilePath = path.resolve(uploadsResolvedBase, path.basename(candidateKey));
+                  if (cacheFilePath.startsWith(uploadsResolvedBase + path.sep)) {
+                    fs.writeFileSync(cacheFilePath, buf);
+                  }
+                } catch {
+                  // ignore cache write error
+                }
               }
+              return {
+                buffer: buf,
+                contentType,
+              };
             }
-            return {
-              buffer: buf,
-              contentType,
-            };
           }
         }
       }
@@ -1215,16 +1864,15 @@ Smart Digital Guestbook & Event Management`;
   app.use('/api/media/r2', async (req, res) => {
     try {
       const key = decodeURIComponent(req.path.replace(/^\/+/, ''));
-      if (!key) {
-        return res.status(400).send('Missing media key');
+      if (!key || key.includes('..') || key.includes('\0') || /^https?:\/\//i.test(key)) {
+        return res.status(400).send('Invalid media key');
       }
-      const resolved = await resolveMediaBuffer(key);
+      const resolved = await resolveMediaBuffer(key, false);
       if (!resolved) {
         return res.status(404).send('Media not found');
       }
       res.setHeader('Content-Type', resolved.contentType);
       res.setHeader('Cache-Control', 'public, max-age=31536000');
-      res.setHeader('Access-Control-Allow-Origin', '*');
       return res.send(resolved.buffer);
     } catch (err: any) {
       return res.status(500).send(err?.message || 'Error serving media');
@@ -1237,8 +1885,13 @@ Smart Digital Guestbook & Event Management`;
       if (!targetUrl) {
         return res.status(400).json({ success: false, error: 'Invalid URL' });
       }
-      const resolved = await resolveMediaBuffer(targetUrl);
-      if (!resolved) {
+      const isRelativeMedia =
+        targetUrl.startsWith('/uploads/') || targetUrl.startsWith('/api/media/r2/');
+      if (!isRelativeMedia && !(await isSafePublicHttpUrl(targetUrl))) {
+        return res.status(400).json({ success: false, error: 'URL tidak diizinkan.' });
+      }
+      const resolved = await resolveMediaBuffer(targetUrl, true);
+      if (!resolved || !resolved.contentType.startsWith('image/')) {
         return res.status(404).json({ success: false, error: 'Failed to fetch image' });
       }
       const base64 = resolved.buffer.toString('base64');
@@ -1252,10 +1905,8 @@ Smart Digital Guestbook & Event Management`;
   });
 
   app.post('/api/media/upload', (req, res) => {
-    const authHeader = String(req.headers['x-auth-token'] || req.headers.authorization || '').trim();
-    if (!authHeader) {
-      return res.status(401).json({ success: false, error: { message: 'Sesi autentikasi diperlukan untuk mengunggah file.' } });
-    }
+    const session = requireAuthenticatedUser(req, res);
+    if (!session) return;
     upload.single('file')(req, res, async (multerErr: any) => {
       if (multerErr) {
         console.error('Multer upload error:', multerErr);
@@ -1335,13 +1986,13 @@ Smart Digital Guestbook & Event Management`;
         }
 
         const key = `${normalizedCategory}/${finalFileName}`;
-        const cdnDomain = (
+        const configuredCdn = (
           process.env.CDN_DOMAIN ||
           process.env.R2_PUBLIC_URL ||
           r2PublicUrl ||
-          'https://cdn.guestly.yulovi.com'
-        ).replace(/\/+$/, '');
-        let finalUrl = `${cdnDomain}/${key}`;
+          ''
+        ).trim().replace(/\/+$/, '');
+        let finalUrl = `/uploads/${finalFileName}`;
 
         const r2Client = getR2Client();
         if (r2Client) {
@@ -1353,12 +2004,11 @@ Smart Digital Guestbook & Event Management`;
               ContentType: finalMimeType,
               CacheControl: 'public, max-age=31536000, immutable',
             }));
+            finalUrl = configuredCdn ? `${configuredCdn}/${key}` : `/api/media/r2/${key}`;
           } catch (r2Error: any) {
             console.warn('R2 upload failed, falling back to local server storage:', r2Error.message);
             finalUrl = `/uploads/${finalFileName}`;
           }
-        } else {
-          finalUrl = `/uploads/${finalFileName}`;
         }
 
         return res.json({
@@ -1381,10 +2031,8 @@ Smart Digital Guestbook & Event Management`;
 
   app.delete('/api/media/delete', async (req, res) => {
     try {
-      const authHeader = String(req.headers['x-auth-token'] || req.headers.authorization || '').trim();
-      if (!authHeader) {
-        return res.status(401).json({ success: false, error: { message: 'Sesi autentikasi diperlukan untuk menghapus file.' } });
-      }
+      const session = requireAuthenticatedUser(req, res);
+      if (!session) return;
       const { key } = req.body;
       if (key && typeof key === 'string' && !key.includes('..')) {
         const uploadsResolvedBase = path.resolve(uploadsBaseDir);
@@ -1414,6 +2062,8 @@ Smart Digital Guestbook & Event Management`;
   });
 
   app.get('/api/media/info', (req, res) => {
+    const session = requireAuthenticatedUser(req, res);
+    if (!session) return;
     try {
       const key = String(req.query.key || '').trim();
       if (!key || key.includes('..')) {
@@ -2119,6 +2769,8 @@ Smart Digital Guestbook & Event Management`;
 
   // Upload browser-rendered 1200x675 personalized E-Invite JPEG to R2 / local OG cache
   app.post('/api/og/einvite/upload', (req, res) => {
+    const session = requireAuthenticatedUser(req, res);
+    if (!session) return;
     upload.single('file')(req, res, async (multerErr: any) => {
       if (multerErr) {
         return res.status(400).json({ success: false, error: multerErr.message });
@@ -2152,9 +2804,12 @@ Smart Digital Guestbook & Event Management`;
             const cdnDomain = (
               process.env.CDN_DOMAIN ||
               process.env.R2_PUBLIC_URL ||
-              'https://cdn.guestly.yulovi.com'
-            ).replace(/\/+$/, '');
-            finalUrl = `${cdnDomain}/${key}`;
+              r2PublicUrl ||
+              ''
+            ).trim().replace(/\/+$/, '');
+            if (cdnDomain) {
+              finalUrl = `${cdnDomain}/${key}`;
+            }
           } catch (r2Err: any) {
             console.warn('E-Invite R2 upload failed, using server OG endpoint:', r2Err?.message);
           }

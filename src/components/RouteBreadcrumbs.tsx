@@ -1,17 +1,20 @@
 import React from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Home, ChevronRight, ArrowLeft } from 'lucide-react';
+import { useSubPageNavEntries } from '../lib/subPageNav';
 
 export interface BreadcrumbSegment {
   label: string;
   shortCode: string;
   to?: string;
+  onClick?: () => void;
   isAction?: boolean;
 }
 
 export default function RouteBreadcrumbs() {
   const location = useLocation();
   const navigate = useNavigate();
+  const subPageEntries = useSubPageNavEntries();
 
   const rawPath = location.pathname.replace(/^\/auth\/login\/?/, '');
   const parts = rawPath ? rawPath.split('/').filter(Boolean) : [];
@@ -78,15 +81,49 @@ export default function RouteBreadcrumbs() {
         });
       } else if (second) {
         if (third === 'edit') {
+          if ((location.state as { returnTo?: string } | null)?.returnTo) {
+            segments.push({
+              label: 'Detail Acara',
+              shortCode: 'Detail',
+              to: `/auth/login/events/${second}`,
+            });
+          }
           segments.push({
-            label: 'Edit',
+            label: 'Edit Acara',
             shortCode: 'Edit',
+            isAction: true,
+          });
+        } else if (third === 'info') {
+          segments.push({
+            label: 'Detail Acara',
+            shortCode: 'Detail',
+            to: `/auth/login/events/${second}`,
+          });
+          segments.push({
+            label: 'Info Acara',
+            shortCode: 'Info',
             isAction: true,
           });
         } else if (third === 'tables') {
           segments.push({
+            label: 'Detail Acara',
+            shortCode: 'Detail',
+            to: `/auth/login/events/${second}`,
+          });
+          segments.push({
             label: 'Manajemen Meja',
             shortCode: 'Tables',
+            isAction: true,
+          });
+        } else if (third === 'rsvp-theme') {
+          segments.push({
+            label: 'Detail Acara',
+            shortCode: 'Detail',
+            to: `/auth/login/events/${second}`,
+          });
+          segments.push({
+            label: 'Tema RSVP',
+            shortCode: 'Theme',
             isAction: true,
           });
         } else if (third === 'send-access') {
@@ -98,6 +135,17 @@ export default function RouteBreadcrumbs() {
           segments.push({
             label: 'Kirim Akses Client',
             shortCode: 'Kirim',
+            isAction: true,
+          });
+        } else if (third === 'send-invitations') {
+          segments.push({
+            label: 'Detail Acara',
+            shortCode: 'Detail',
+            to: `/auth/login/events/${second}`,
+          });
+          segments.push({
+            label: 'Kirim Undangan WhatsApp',
+            shortCode: 'KirimUndangan',
             isAction: true,
           });
         } else if (third === 'scan') {
@@ -340,7 +388,53 @@ export default function RouteBreadcrumbs() {
     }
   }
 
+  if (subPageEntries.length > 0) {
+    const baseSegment = segments[segments.length - 1];
+    if (baseSegment && !baseSegment.onClick && baseSegment.to !== location.pathname) {
+      baseSegment.onClick = () => {
+        [...subPageEntries].reverse().forEach((entry) => entry.onBack());
+      };
+    }
+
+    subPageEntries.forEach((entry, entryIdx) => {
+      if (entry.label) {
+        segments.push({
+          label: entry.label,
+          shortCode: entry.id,
+          isAction: true,
+          onClick:
+            entryIdx < subPageEntries.length - 1
+              ? () => {
+                  for (let i = subPageEntries.length - 1; i > entryIdx; i--) {
+                    subPageEntries[i].onBack();
+                  }
+                }
+              : undefined,
+        });
+      }
+    });
+  }
+
+  const topSubPage = subPageEntries.length > 0 ? subPageEntries[subPageEntries.length - 1] : null;
+  const routeReturnTo = (location.state as { returnTo?: string } | null)?.returnTo;
   const parentSegment = segments.length > 1 ? segments[segments.length - 2] : null;
+  const canRouteBack =
+    Boolean(routeReturnTo) ||
+    Boolean(parentSegment?.to && parentSegment.to !== location.pathname && segments.length > 2);
+
+  const handleBackClick = () => {
+    if (topSubPage) {
+      topSubPage.onBack();
+      return;
+    }
+    if (routeReturnTo) {
+      navigate(routeReturnTo);
+      return;
+    }
+    if (parentSegment?.to) {
+      navigate(parentSegment.to);
+    }
+  };
 
   return (
     <div className="mb-4 flex items-center justify-between gap-2">
@@ -354,7 +448,16 @@ export default function RouteBreadcrumbs() {
               {idx > 0 && (
                 <ChevronRight className="w-4 h-4 text-gray-400 shrink-0" />
               )}
-              {seg.to && !isLast ? (
+              {seg.onClick && !isLast ? (
+                <button
+                  type="button"
+                  onClick={seg.onClick}
+                  className="inline-flex items-center gap-1.5 font-medium text-gray-500 hover:text-[#8C3A50] transition-colors cursor-pointer"
+                >
+                  {isFirst && <Home className="w-4 h-4 text-gray-400 shrink-0" />}
+                  <span>{seg.label}</span>
+                </button>
+              ) : seg.to && !isLast ? (
                 <Link
                   to={seg.to}
                   className="inline-flex items-center gap-1.5 font-medium text-gray-500 hover:text-[#8C3A50] transition-colors"
@@ -373,10 +476,10 @@ export default function RouteBreadcrumbs() {
         })}
       </nav>
 
-      {parentSegment?.to && parentSegment.to !== location.pathname && segments.length > 2 && (
+      {(topSubPage || canRouteBack) && (
         <button
           type="button"
-          onClick={() => navigate(parentSegment.to!)}
+          onClick={handleBackClick}
           className="inline-flex items-center gap-1 text-xs font-medium text-gray-500 hover:text-[#8C3A50] transition-colors cursor-pointer shrink-0"
         >
           <ArrowLeft className="w-3.5 h-3.5" />

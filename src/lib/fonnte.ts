@@ -110,12 +110,21 @@ export async function checkFonnteDevice(
       idToken = await user.getIdToken();
     }
 
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+    };
+    if (idToken) {
+      headers['X-Auth-Token'] = idToken;
+      if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.run.app')) {
+        headers['Authorization'] = `Bearer ${idToken}`;
+      }
+    }
+
     const response = await fetch('/api/fonnte/check-device', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-      },
+      credentials: 'include',
+      headers,
       body: JSON.stringify({
         token: cleanToken || undefined,
         useGlobal,
@@ -152,12 +161,21 @@ export async function fetchFonnteGroups(
       idToken = await user.getIdToken();
     }
 
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+    };
+    if (idToken) {
+      headers['X-Auth-Token'] = idToken;
+      if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.run.app')) {
+        headers['Authorization'] = `Bearer ${idToken}`;
+      }
+    }
+
     const response = await fetch('/api/fonnte/groups', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-      },
+      credentials: 'include',
+      headers,
       body: JSON.stringify({
         token: cleanToken || resolvedClientToken || undefined,
         useGlobal: !cleanToken && useGlobal,
@@ -286,12 +304,21 @@ export async function sendFonnteMessage(
       idToken = await user.getIdToken();
     }
 
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+    };
+    if (idToken) {
+      headers['X-Auth-Token'] = idToken;
+      if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.run.app')) {
+        headers['Authorization'] = `Bearer ${idToken}`;
+      }
+    }
+
     const response = await fetch('/api/send-whatsapp', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-      },
+      credentials: 'include',
+      headers,
       body: JSON.stringify({
         target: normalizedTarget,
         message,

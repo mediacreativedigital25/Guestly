@@ -413,14 +413,6 @@ Apabila memerlukan bantuan atau penyesuaian data, silakan hubungi tim kami kapan
       {/* Compact Top Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <Link
-            to={backTarget}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:text-[#8C3A50] hover:border-rose-200 hover:bg-rose-50 transition-colors"
-            title="Kembali"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Kembali</span>
-          </Link>
           <span
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold ${
               passwordFromDb

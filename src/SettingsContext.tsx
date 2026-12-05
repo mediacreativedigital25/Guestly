@@ -4,6 +4,7 @@ import { db } from './lib/firebase';
 import { resolveMediaUrl } from './lib/utils';
 
 interface GlobalSettings {
+  appName?: string;
   logoUrl?: string;
   faviconUrl?: string;
   adminPhone?: string;

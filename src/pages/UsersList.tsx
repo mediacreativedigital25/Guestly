@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { collection, query, doc, getDoc, deleteDoc, updateDoc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, createAuthUserSilently } from '../lib/firebase';
+import { updatePassword } from 'firebase/auth';
 import { User, Role, StaffType, EventRecord } from '../types';
 import {
   Shield,
@@ -805,7 +806,7 @@ export default function UsersList() {
         if (editUserPassword.trim().length < 6) {
           throw new Error('Password baru minimal 6 karakter.');
         }
-        updateData._password = editUserPassword.trim();
+        await updatePassword({ uid: editingUserId } as any, editUserPassword.trim());
       }
 
       await updateDoc(doc(db, 'users', editingUserId), updateData);
@@ -1062,7 +1063,6 @@ export default function UsersList() {
         ...(effectiveNewRole === 'staff'
           ? {
               assignmentNotes: newUserAssignmentNotes.trim(),
-              _password: newUserPassword.trim(),
             }
           : {}),
         partnerId: resolvedPartnerId,

@@ -1,5 +1,61 @@
 import { supabase } from './supabase';
-import { encodeCheckInStaff, decodeCheckInStaff, encodeSouvenirMeta, decodeSouvenirMeta } from './checkInUtils';
+import { isTransientNetworkError } from './supabaseDb';
+import {
+  encodeCheckInStaff,
+  decodeCheckInStaff,
+  encodeSouvenirMeta,
+  decodeSouvenirMeta,
+  encodeGuestAddressAndAudit,
+  decodeGuestAddressAndAudit,
+  GuestAuditMeta,
+} from './checkInUtils';
+
+function safeCompatIsoString(val: any): string | null {
+  if (!val) return null;
+  try {
+    if (typeof val === 'string') {
+      const ms = Date.parse(val);
+      return isNaN(ms) ? null : new Date(ms).toISOString();
+    }
+    if (typeof val === 'number') {
+      return isNaN(val) ? null : new Date(val).toISOString();
+    }
+    if (val instanceof Date) {
+      return isNaN(val.getTime()) ? null : val.toISOString();
+    }
+    if (typeof val.toDate === 'function') {
+      const d = val.toDate();
+      return d && !isNaN(d.getTime()) ? d.toISOString() : null;
+    }
+    if (typeof val.toISOString === 'function') {
+      return val.toISOString();
+    }
+    if (typeof val.seconds === 'number') {
+      return new Date(val.seconds * 1000).toISOString();
+    }
+    const d = new Date(val);
+    return isNaN(d.getTime()) ? null : d.toISOString();
+  } catch {
+    return null;
+  }
+}
+
+async function runCompatNetworkRetry<T>(
+  operation: () => PromiseLike<{ data: T; error: any }>,
+  maxRetries = 2
+): Promise<{ data: T; error: any }> {
+  let lastResult = await operation();
+  let attempt = 0;
+  while (lastResult.error && isTransientNetworkError(lastResult.error) && attempt < maxRetries) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      break;
+    }
+    attempt++;
+    await new Promise((resolve) => setTimeout(resolve, attempt * 350));
+    lastResult = await operation();
+  }
+  return lastResult;
+}
 
 export class Timestamp {
   seconds: number;
@@ -194,7 +250,11 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     operationType,
     path,
   };
-  console.error('Supabase Database Error:', errInfo);
+  if (isTransientNetworkError(error)) {
+    console.warn('Transient Supabase Network Error:', errInfo);
+  } else {
+    console.error('Supabase Database Error:', errInfo);
+  }
   return errInfo;
 }
 
@@ -443,6 +503,12 @@ function encodeGuestTitleAndEmail(title?: string | null, email?: string | null):
 
 function rowToGuestModel(row: any): any {
   const { title, email } = decodeGuestTitleAndEmail(row.email);
+  const { address, audit } = decodeGuestAddressAndAudit(row.notes);
+  const initialPax = audit?.initialPax ?? (row.pax ? Number(row.pax) : 1);
+  const actualPax = audit?.actualPax ?? (row.attended ? Number(row.pax || 1) : undefined);
+  const paxDelta = audit?.paxDelta ?? (actualPax !== undefined && initialPax !== undefined ? actualPax - initialPax : undefined);
+  const actualSouvenirCount = audit?.actualSouvenirCount ?? (row.souvenir_taken ? 1 : 0);
+
   return hydrateDates({
     id: row.id,
     eventId: row.event_id,
@@ -456,6 +522,12 @@ function rowToGuestModel(row: any): any {
     tableNumber: row.seat || '',
     seat: row.seat || '',
     pax: row.pax ?? 1,
+    initialPax,
+    actualPax,
+    paxDelta,
+    actualSouvenirCount,
+    paxAuditLogs: audit?.paxAuditLogs || [],
+    checkInNotes: audit?.checkInNotes || '',
     session: row.session || '',
     rsvpStatus: row.rsvp_status || row.status || 'pending',
     status: row.status || row.rsvp_status || 'pending',
@@ -471,8 +543,8 @@ function rowToGuestModel(row: any): any {
     souvenirTakenBy: decodeSouvenirMeta(row.souvenir_type).souvenirTakenBy || null,
     wishes: row.wishes || '',
     stickerUrl: row.sticker_url || '',
-    address: row.notes || '',
-    notes: row.notes || '',
+    address,
+    notes: address,
     createdAt: row.created_at || new Date().toISOString(),
     updatedAt: row.updated_at || new Date().toISOString(),
     timestamp: row.updated_at || row.created_at || new Date().toISOString(),
@@ -486,8 +558,12 @@ function guestModelToRow(id: string, eventId: string, data: any, existingRow?: a
     s.title !== undefined ? String(s.title || '').trim() : existingDecoded.title;
   const resolvedEmail =
     s.email !== undefined ? String(s.email || '').trim() : existingDecoded.email;
+  const isAttendedAfter =
+    s.attended !== undefined ? Boolean(s.attended) : Boolean(existingRow?.attended);
   const checkInRaw =
-    s.checkInTime !== undefined
+    !isAttendedAfter && s.attended === false
+      ? null
+      : s.checkInTime !== undefined
       ? s.checkInTime
       : s.attendedAt !== undefined
       ? s.attendedAt
@@ -497,8 +573,64 @@ function guestModelToRow(id: string, eventId: string, data: any, existingRow?: a
   const rsvp = s.rsvpStatus ?? s.status ?? existingRow?.rsvp_status ?? 'pending';
   const validStatus = ['pending', 'attending', 'declined'].includes(rsvp) ? rsvp : 'pending';
 
-  const rawStaffInput = s.checkInStaff !== undefined ? s.checkInStaff : existingRow?.check_in_staff ?? null;
-  const rawMethodInput = s.checkInMethod !== undefined ? s.checkInMethod : undefined;
+  const rawStaffInput =
+    !isAttendedAfter && s.attended === false
+      ? null
+      : s.checkInStaff !== undefined
+      ? s.checkInStaff
+      : existingRow?.check_in_staff ?? null;
+  const rawMethodInput =
+    !isAttendedAfter && s.attended === false
+      ? undefined
+      : s.checkInMethod !== undefined
+      ? s.checkInMethod
+      : undefined;
+
+  const existingAudit = decodeGuestAddressAndAudit(existingRow?.notes);
+  const rawAddress = s.address !== undefined ? s.address : s.notes !== undefined ? s.notes : existingAudit.address;
+  const paxWasExplicitlyEdited = s.pax !== undefined && s.actualPax === undefined;
+
+  let initialPax =
+    s.initialPax !== undefined
+      ? Number(s.initialPax)
+      : existingAudit.audit?.initialPax ?? (existingRow?.pax ?? 1);
+  let actualPax =
+    s.actualPax !== undefined ? Number(s.actualPax) : existingAudit.audit?.actualPax;
+
+  if (!isAttendedAfter) {
+    if (paxWasExplicitlyEdited) {
+      initialPax = Number(s.pax);
+    }
+    actualPax = undefined;
+  } else if (paxWasExplicitlyEdited) {
+    actualPax = Number(s.pax);
+  }
+
+  const paxDelta =
+    s.paxDelta !== undefined
+      ? Number(s.paxDelta)
+      : actualPax !== undefined
+      ? actualPax - initialPax
+      : undefined;
+  const actualSouvenirCount = s.actualSouvenirCount !== undefined ? Number(s.actualSouvenirCount) : (s.souvenirQuantity !== undefined ? Number(s.souvenirQuantity) : existingAudit.audit?.actualSouvenirCount);
+  const checkInNotes = s.checkInNotes !== undefined ? String(s.checkInNotes || '').trim() : existingAudit.audit?.checkInNotes;
+  const paxAuditLogs = s.paxAuditLogs !== undefined ? s.paxAuditLogs : existingAudit.audit?.paxAuditLogs;
+
+  const resolvedAudit: GuestAuditMeta = {
+    initialPax,
+    actualPax,
+    paxDelta,
+    actualSouvenirCount,
+    checkInNotes,
+    paxAuditLogs,
+  };
+
+  const resolvedPaxNumber =
+    actualPax !== undefined
+      ? Number(actualPax)
+      : s.pax !== undefined
+      ? Number(s.pax)
+      : initialPax ?? existingRow?.pax ?? 1;
 
   return {
     id,
@@ -510,12 +642,12 @@ function guestModelToRow(id: string, eventId: string, data: any, existingRow?: a
     category: s.category !== undefined ? s.category : existingRow?.category ?? 'Reguler',
     qr_code: s.invitationType !== undefined ? (s.invitationType || null) : existingRow?.qr_code ?? null,
     seat: s.tableNumber !== undefined ? s.tableNumber : s.seat !== undefined ? s.seat : existingRow?.seat ?? null,
-    pax: s.pax !== undefined ? Number(s.pax) : existingRow?.pax ?? 1,
+    pax: resolvedPaxNumber,
     session: s.session !== undefined ? s.session : existingRow?.session ?? null,
     status: validStatus,
     rsvp_status: rsvp,
-    attended: s.attended !== undefined ? Boolean(s.attended) : Boolean(existingRow?.attended),
-    check_in_time: checkInRaw ? new Date(checkInRaw).toISOString() : null,
+    attended: isAttendedAfter,
+    check_in_time: safeCompatIsoString(checkInRaw),
     check_in_staff: encodeCheckInStaff(rawStaffInput, rawMethodInput),
     souvenir_taken:
       s.souvenirTaken !== undefined
@@ -529,16 +661,19 @@ function guestModelToRow(id: string, eventId: string, data: any, existingRow?: a
       const nextBy = s.souvenirTakenBy !== undefined ? s.souvenirTakenBy : existingSouv.souvenirTakenBy ?? null;
       return encodeSouvenirMeta(nextName, nextBy);
     })(),
-    souvenir_time: souvenirTimeRaw ? new Date(souvenirTimeRaw).toISOString() : null,
+    souvenir_time: safeCompatIsoString(souvenirTimeRaw),
     wishes: s.wishes !== undefined ? s.wishes : existingRow?.wishes ?? null,
     sticker_url: s.stickerUrl !== undefined ? s.stickerUrl : existingRow?.sticker_url ?? null,
-    notes: s.address !== undefined ? s.address : s.notes !== undefined ? s.notes : existingRow?.notes ?? null,
+    notes: encodeGuestAddressAndAudit(rawAddress, resolvedAudit),
     updated_at: new Date().toISOString(),
   };
 }
 
 function rowToUserModel(row: any, metaData?: any): any {
-  const extra = metaData && typeof metaData === 'object' ? metaData : {};
+  const extra = metaData && typeof metaData === 'object' ? { ...metaData } : {};
+  delete extra._password;
+  delete extra._passwordHash;
+  delete extra.password;
   const resolvedRole = extra.role || row.role || 'client';
   return hydrateDates({
     ...extra,
@@ -567,7 +702,12 @@ function rowToUserModel(row: any, metaData?: any): any {
 
 // ================= CORE CRUD OPERATIONS =================
 
-function applyFieldOperators(existing: Record<string, any>, incoming: Record<string, any>, merge: boolean): Record<string, any> {
+function applyFieldOperators(
+  existing: Record<string, any>,
+  incoming: Record<string, any>,
+  merge: boolean,
+  preserveNullOnDelete = false
+): Record<string, any> {
   const base = merge ? serializeForStorage(existing) || {} : {};
   for (const [k, v] of Object.entries(incoming)) {
     if (v === undefined) {
@@ -576,7 +716,11 @@ function applyFieldOperators(existing: Record<string, any>, incoming: Record<str
     }
     if (v && typeof v === 'object') {
       if (v.__op === 'deleteField') {
-        delete base[k];
+        if (preserveNullOnDelete) {
+          base[k] = null;
+        } else {
+          delete base[k];
+        }
         continue;
       }
       if (v.__op === 'increment') {
@@ -699,7 +843,11 @@ export async function getDoc(docRef: DocRef): Promise<DocSnapshot> {
     if (userRow) {
       return new DocSnapshot(id, rowToUserModel(userRow, metaRow?.data), docRef);
     }
-    return new DocSnapshot(id, hydrateDates({ id, ...metaRow?.data }), docRef);
+    const cleanMeta = { ...(metaRow?.data || {}) };
+    delete cleanMeta._password;
+    delete cleanMeta._passwordHash;
+    delete cleanMeta.password;
+    return new DocSnapshot(id, hydrateDates({ id, ...cleanMeta }), docRef);
   }
 
   if (collectionName === 'settings') {
@@ -779,8 +927,13 @@ async function fetchAllRows(buildQuery: () => any): Promise<any[]> {
   let all: any[] = [];
   let from = 0;
   while (true) {
-    const { data, error } = await buildQuery().range(from, from + PAGE_SIZE - 1);
-    if (error || !data || data.length === 0) break;
+    const { data, error } = await runCompatNetworkRetry<any[]>(() =>
+      buildQuery().range(from, from + PAGE_SIZE - 1)
+    );
+    if (error) {
+      throw error;
+    }
+    if (!data || data.length === 0) break;
     all.push(...data);
     if (data.length < PAGE_SIZE) break;
     from += PAGE_SIZE;
@@ -851,7 +1004,11 @@ export async function getDocs(queryOrRef: any): Promise<QuerySnapshot> {
     }
     for (const [uid, mData] of metaMap.entries()) {
       if (!seen.has(uid) && mData) {
-        docs.push(new DocSnapshot(uid, hydrateDates({ id: uid, uid, ...mData }), doc(db, 'users', uid)));
+        const cleanMeta = { ...mData };
+        delete cleanMeta._password;
+        delete cleanMeta._passwordHash;
+        delete cleanMeta.password;
+        docs.push(new DocSnapshot(uid, hydrateDates({ id: uid, uid, ...cleanMeta }), doc(db, 'users', uid)));
       }
     }
   } else if (collectionName === 'settings') {
@@ -925,13 +1082,18 @@ export async function setDoc(docRef: DocRef, data: any, options?: { merge?: bool
   if (collectionName === 'events') {
     let existingRow: any = null;
     if (merge) {
-      const { data: ex } = await supabase.from('events').select('*').eq('id', id).maybeSingle();
+      const { data: ex, error: exErr } = await runCompatNetworkRetry(() =>
+        supabase.from('events').select('*').eq('id', id).maybeSingle()
+      );
+      if (exErr) throw exErr;
       existingRow = ex;
     }
     const existingModel = existingRow ? rowToEventModel(existingRow) : {};
     const updatedModel = applyFieldOperators(existingModel, data, merge);
     const row = eventModelToRow(id, updatedModel, existingRow);
-    const { error } = await supabase.from('events').upsert(row, { onConflict: 'id' });
+    const { error } = await runCompatNetworkRetry(() =>
+      supabase.from('events').upsert(row, { onConflict: 'id' })
+    );
     if (error) throw error;
     notifyLocalListeners('events', id);
     return;
@@ -940,14 +1102,19 @@ export async function setDoc(docRef: DocRef, data: any, options?: { merge?: bool
   if (collectionName === 'guests') {
     let existingRow: any = null;
     if (merge) {
-      const { data: ex } = await supabase.from('guests').select('*').eq('id', id).maybeSingle();
+      const { data: ex, error: exErr } = await runCompatNetworkRetry(() =>
+        supabase.from('guests').select('*').eq('id', id).maybeSingle()
+      );
+      if (exErr) throw exErr;
       existingRow = ex;
     }
     const existingModel = existingRow ? rowToGuestModel(existingRow) : {};
-    const updatedModel = applyFieldOperators(existingModel, data, merge);
+    const updatedModel = applyFieldOperators(existingModel, data, merge, true);
     const eventId = parentId || updatedModel.eventId || existingRow?.event_id;
     const row = guestModelToRow(id, eventId, updatedModel, existingRow);
-    const { error } = await supabase.from('guests').upsert(row, { onConflict: 'id' });
+    const { error } = await runCompatNetworkRetry(() =>
+      supabase.from('guests').upsert(row, { onConflict: 'id' })
+    );
     if (error) throw error;
 
     if (row.attended && eventId) {
@@ -971,29 +1138,44 @@ export async function setDoc(docRef: DocRef, data: any, options?: { merge?: bool
   }
 
   if (collectionName === 'users') {
-    const existingSnap = await getDoc(docRef);
-    const existingExists = Boolean(existingSnap?.exists());
+    const [{ data: existingUserRow }, { data: existingMetaRow }] = await Promise.all([
+      supabase.from('users').select('*').eq('id', id).maybeSingle(),
+      supabase.from('settings').select('data').eq('id', `doc:users:${id}`).maybeSingle(),
+    ]);
+    const existingExists = Boolean(existingUserRow || existingMetaRow?.data);
     // Safety guard: if this is a partial merge update without email/role and existing doc wasn't found, abort to prevent overwriting profile with empty fallbacks
     if (merge && !existingExists && !data?.email) {
       return;
     }
-    const existingModel = existingExists ? existingSnap.data() : {};
-    const preservedPassword = existingModel?._password;
-    const preservedEmail = existingModel?.email;
-    const preservedName = existingModel?.name;
-    const preservedRole = existingModel?.role;
+    const rawMeta = existingMetaRow?.data && typeof existingMetaRow.data === 'object' ? existingMetaRow.data : {};
+    const existingModel = existingExists
+      ? existingUserRow
+        ? rowToUserModel(existingUserRow, rawMeta)
+        : { id, ...rawMeta }
+      : {};
+    const preservedPasswordHash = rawMeta._passwordHash;
+    const preservedLegacyPassword = rawMeta._password;
+    const preservedEmail = rawMeta.email || existingUserRow?.email;
+    const preservedName = rawMeta.name || existingUserRow?.name;
+    const preservedRole = rawMeta.role || existingUserRow?.role;
 
-    const updatedModel = applyFieldOperators(existingModel, data, merge);
-    if (data?._password || data?.password) {
-      updatedModel._password = data._password || data.password;
-      delete updatedModel.password;
-    } else if (preservedPassword && !updatedModel._password) {
-      updatedModel._password = preservedPassword;
+    const sanitizedIncoming = { ...(data || {}) };
+    delete sanitizedIncoming._password;
+    delete sanitizedIncoming._passwordHash;
+    delete sanitizedIncoming.password;
+
+    const updatedModel = applyFieldOperators(existingModel, sanitizedIncoming, merge);
+    delete updatedModel._password;
+    delete updatedModel.password;
+    if (preservedPasswordHash) {
+      updatedModel._passwordHash = preservedPasswordHash;
+    } else if (preservedLegacyPassword) {
+      updatedModel._password = preservedLegacyPassword;
     }
     if (merge) {
-      if (!data?.email && preservedEmail) updatedModel.email = preservedEmail;
-      if (!data?.name && preservedName) updatedModel.name = preservedName;
-      if (!data?.role && preservedRole) updatedModel.role = preservedRole;
+      if (!sanitizedIncoming.email && preservedEmail) updatedModel.email = preservedEmail;
+      if (!sanitizedIncoming.name && preservedName) updatedModel.name = preservedName;
+      if (!sanitizedIncoming.role && preservedRole) updatedModel.role = preservedRole;
     }
 
     const exactRole = updatedModel.role || preservedRole || 'client';
@@ -1289,7 +1471,7 @@ export function onSnapshot(target: any, onNext: (snap: any) => void, onError?: (
   };
 }
 
-// ================= AUTHENTICATION (100% SUPABASE) =================
+// ================= AUTHENTICATION (SERVER-VERIFIED SESSION + SUPABASE) =================
 
 export interface User {
   uid: string;
@@ -1303,6 +1485,13 @@ export interface User {
 }
 
 const SESSION_STORAGE_KEY = 'guestly_supabase_auth_user';
+// Signed session bearer token held strictly in JS memory (never localStorage/sessionStorage)
+let memoryAuthToken: string | null = null;
+let sessionBootstrapPromise: Promise<void> | null = null;
+
+export function getMemoryAuthToken(): string | null {
+  return memoryAuthToken;
+}
 
 function loadStoredUser(): User | null {
   if (typeof window === 'undefined') return null;
@@ -1332,6 +1521,60 @@ function saveStoredUser(u: User | null) {
   }
 }
 
+async function refreshSessionTokenFromServer(): Promise<string> {
+  if (typeof window === 'undefined') return '';
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return memoryAuthToken || '';
+  }
+  try {
+    const res = await fetch('/api/auth/session', {
+      method: 'GET',
+      credentials: 'include',
+      headers: {
+        ...(memoryAuthToken ? { 'X-Auth-Token': memoryAuthToken } : {}),
+      },
+    });
+    if (!res.ok) {
+      if (res.status === 401) {
+        memoryAuthToken = null;
+        if (auth.currentUser) {
+          auth.currentUser = null;
+          saveStoredUser(null);
+          authListeners.forEach((cb) => cb(null));
+        }
+      }
+      return '';
+    }
+    const data = await res.json().catch(() => null);
+    if (data?.authenticated && data?.token && data?.user?.uid) {
+      memoryAuthToken = String(data.token);
+      const nextUser = createAuthUserObject(
+        data.user.uid,
+        data.user.email || null,
+        data.user.displayName || null
+      );
+      if (auth.currentUser?.uid !== nextUser.uid) {
+        setCurrentAuthUser(nextUser);
+      } else {
+        auth.currentUser = nextUser;
+        saveStoredUser(nextUser);
+      }
+      return memoryAuthToken;
+    }
+  } catch {
+    // Offline or network hiccup: keep cached non-secret profile for offline scanner
+  }
+  return memoryAuthToken || '';
+}
+
+function ensureSessionBootstrapped(): Promise<void> {
+  if (sessionBootstrapPromise) return sessionBootstrapPromise;
+  sessionBootstrapPromise = (async () => {
+    await refreshSessionTokenFromServer();
+  })();
+  return sessionBootstrapPromise;
+}
+
 function createAuthUserObject(uid: string, email: string | null, displayName: string | null): User {
   return {
     uid,
@@ -1341,7 +1584,10 @@ function createAuthUserObject(uid: string, email: string | null, displayName: st
     isAnonymous: false,
     tenantId: null,
     providerData: [{ providerId: 'password', displayName, email, photoURL: null }],
-    getIdToken: async () => `supabase-token:${uid}`,
+    getIdToken: async () => {
+      if (memoryAuthToken) return memoryAuthToken;
+      return await refreshSessionTokenFromServer();
+    },
   };
 }
 
@@ -1350,15 +1596,28 @@ const authListeners = new Set<(user: User | null) => void>();
 export const auth: {
   currentUser: User | null;
   signOut: () => Promise<void>;
+  __isSecondary?: boolean;
 } = {
   currentUser: loadStoredUser(),
   async signOut() {
+    memoryAuthToken = null;
     auth.currentUser = null;
     saveStoredUser(null);
+    if (typeof window !== 'undefined' && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      }).catch(() => {});
+    }
     await supabase.auth.signOut().catch(() => {});
     authListeners.forEach((cb) => cb(null));
   },
 };
+
+if (typeof window !== 'undefined') {
+  ensureSessionBootstrapped();
+}
 
 function setCurrentAuthUser(u: User | null) {
   auth.currentUser = u;
@@ -1366,7 +1625,16 @@ function setCurrentAuthUser(u: User | null) {
   authListeners.forEach((cb) => cb(u));
 }
 
-export function getAuth(_app?: any) {
+export function getAuth(app?: any) {
+  if (app?.name && app.name !== '[DEFAULT]') {
+    return {
+      currentUser: null,
+      __isSecondary: true,
+      async signOut() {
+        // Secondary auth signOut should never clear the primary admin session
+      },
+    };
+  }
   return auth;
 }
 
@@ -1375,179 +1643,118 @@ export const googleProvider = new GoogleAuthProvider();
 
 export function onAuthStateChanged(_authObj: any, callback: (user: User | null) => void) {
   authListeners.add(callback);
-  Promise.resolve().then(() => {
-    callback(auth.currentUser);
-  });
+  if (auth.currentUser) {
+    Promise.resolve().then(() => {
+      callback(auth.currentUser);
+    });
+  } else {
+    ensureSessionBootstrapped().finally(() => {
+      callback(auth.currentUser);
+    });
+  }
   return () => {
     authListeners.delete(callback);
   };
 }
 
-async function findSupabaseUserByEmail(email: string): Promise<{ id: string; email: string; name: string; meta: any } | null> {
-  const cleanEmail = email.trim().toLowerCase();
-  const { data: userRow } = await supabase
-    .from('users')
-    .select('*')
-    .ilike('email', cleanEmail)
-    .maybeSingle();
-
-  if (userRow) {
-    const { data: metaRow } = await supabase
-      .from('settings')
-      .select('data')
-      .eq('id', `doc:users:${userRow.id}`)
-      .maybeSingle();
-    return {
-      id: userRow.id,
-      email: userRow.email,
-      name: userRow.name || metaRow?.data?.name || 'User',
-      meta: metaRow?.data || {},
-    };
-  }
-
-  // Also search in settings doc:users:*
-  const { data: metaRows } = await supabase.from('settings').select('*').like('id', 'doc:users:%');
-  for (const row of metaRows || []) {
-    if (row.data?.email && String(row.data.email).trim().toLowerCase() === cleanEmail) {
-      const uid = row.id.replace('doc:users:', '');
-      return {
-        id: uid,
-        email: row.data.email,
-        name: row.data.name || 'User',
-        meta: row.data,
-      };
-    }
-  }
-  return null;
-}
-
 export async function signInWithEmailAndPassword(_authObj: any, email: string, password: string) {
-  const found = await findSupabaseUserByEmail(email);
-  if (!found) {
-    throw new Error('Akun dengan email tersebut tidak ditemukan di Supabase.');
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+    body: JSON.stringify({ email, password }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success || !data?.user?.uid) {
+    throw new Error(data?.error || 'Email atau password salah.');
   }
 
-  const savedPassword = found.meta?._password;
-  if (savedPassword && savedPassword !== password) {
-    throw new Error('Password yang Anda masukkan salah.');
-  }
-
-  // If this user was migrated from Firebase and doesn't have _password saved yet, bind it now
-  if (!savedPassword) {
-    await supabase.from('settings').upsert(
-      {
-        id: `doc:users:${found.id}`,
-        data: { ...found.meta, id: found.id, email: found.email, name: found.name, _password: password },
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
-    );
-  }
-
-  const userObj = createAuthUserObject(found.id, found.email, found.name);
+  memoryAuthToken = String(data.token || '');
+  const userObj = createAuthUserObject(
+    data.user.uid,
+    data.user.email || email.trim(),
+    data.user.displayName || null
+  );
   setCurrentAuthUser(userObj);
   return { user: userObj };
 }
 
-export async function createUserWithEmailAndPassword(_authObj: any, email: string, password: string) {
-  const existing = await findSupabaseUserByEmail(email);
-  if (existing) {
-    throw new Error('Email sudah terdaftar. Silakan gunakan email lain atau login.');
+export async function createUserWithEmailAndPassword(authObj: any, email: string, password: string) {
+  if (authObj?.__isSecondary) {
+    const uid = await createAuthUserSilently(email, password);
+    const cleanEmail = email.trim().toLowerCase();
+    return {
+      user: createAuthUserObject(uid, cleanEmail, cleanEmail.split('@')[0] || null),
+    };
   }
 
-  const uid = generateId();
-  const cleanEmail = email.trim();
-  const role = cleanEmail === '64.iklas@gmail.com' ? 'superadmin' : 'client';
-
-  await supabase.from('users').upsert(
-    {
-      id: uid,
-      email: cleanEmail,
-      name: cleanEmail.split('@')[0],
-      role,
-      updated_at: new Date().toISOString(),
+  const res = await fetch('/api/auth/register', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
     },
-    { onConflict: 'id' }
-  );
+    body: JSON.stringify({ email, password }),
+  });
 
-  await supabase.from('settings').upsert(
-    {
-      id: `doc:users:${uid}`,
-      data: {
-        id: uid,
-        uid,
-        email: cleanEmail,
-        role,
-        _password: password,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      },
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success || !data?.user?.uid) {
+    throw new Error(data?.error || 'Email sudah terdaftar atau gagal membuat akun.');
+  }
 
-  const userObj = createAuthUserObject(uid, cleanEmail, cleanEmail.split('@')[0]);
+  memoryAuthToken = String(data.token || '');
+  const userObj = createAuthUserObject(
+    data.user.uid,
+    data.user.email || email.trim(),
+    data.user.displayName || null
+  );
   setCurrentAuthUser(userObj);
   return { user: userObj };
 }
 
 export async function createAuthUserSilently(email: string, password: string): Promise<string> {
-  const existing = await findSupabaseUserByEmail(email);
-  if (existing) {
-    return existing.id;
+  const token = memoryAuthToken || (await refreshSessionTokenFromServer());
+  const res = await fetch('/api/auth/create-user', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+      ...(token ? { 'X-Auth-Token': token } : {}),
+    },
+    body: JSON.stringify({ email, password }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success || !data?.uid) {
+    throw new Error(data?.error || 'Gagal membuat akun user baru.');
   }
-
-  const uid = generateId();
-  const cleanEmail = email.trim();
-
-  await supabase.from('users').upsert(
-    {
-      id: uid,
-      email: cleanEmail,
-      name: cleanEmail.split('@')[0],
-      role: 'client',
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
-
-  await supabase.from('settings').upsert(
-    {
-      id: `doc:users:${uid}`,
-      data: {
-        id: uid,
-        uid,
-        email: cleanEmail,
-        role: 'client',
-        _password: password,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      },
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
-
-  return uid;
+  return String(data.uid);
 }
 
 export async function updatePassword(user: User, newPassword: string): Promise<void> {
   if (!user?.uid) throw new Error('User tidak ditemukan.');
-  const { data: metaRow } = await supabase
-    .from('settings')
-    .select('data')
-    .eq('id', `doc:users:${user.uid}`)
-    .maybeSingle();
-
-  await supabase.from('settings').upsert(
-    {
-      id: `doc:users:${user.uid}`,
-      data: { ...(metaRow?.data || {}), _password: newPassword, updatedAt: new Date().toISOString() },
-      updated_at: new Date().toISOString(),
+  const token = memoryAuthToken || (await refreshSessionTokenFromServer());
+  const res = await fetch('/api/auth/change-password', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+      ...(token ? { 'X-Auth-Token': token } : {}),
     },
-    { onConflict: 'id' }
-  );
+    body: JSON.stringify({ targetUid: user.uid, newPassword }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || 'Gagal memperbarui kata sandi.');
+  }
 }
 
 export async function signInWithPopup(_authObj: any, _provider?: any) {

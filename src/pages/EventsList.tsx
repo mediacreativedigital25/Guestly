@@ -7,7 +7,6 @@ import { parseFirestoreDate, canUserAccessEvent, canUserCreateEvent, getUserBusi
 import { format } from 'date-fns';
 import { Link, useNavigate, useLocation, useParams } from 'react-router-dom';
 import { Plus, Image as ImageIcon, Trash2, Edit, ScanLine, Eye, ArrowUp, ArrowDown, Gift, Building2, Lock, Sparkles, Check, MapPin, ExternalLink, Crown, Users, Search, X, Armchair, Monitor, Send, Clock, AlertTriangle, RefreshCw } from 'lucide-react';
-import { Modal } from '../components/Modal';
 import { MediaUploader } from '../components/media/MediaUploader';
 import { EInvitationCard, splitCoupleNames } from '../components/EInvitationCard';
 import { GreetingScreenCanvas } from '../components/GreetingScreenCanvas';
@@ -15,6 +14,7 @@ import { eInviteTemplateService, DEFAULT_EINVITE_TEMPLATES } from '../services/e
 import { greetingTemplateService, DEFAULT_GREETING_TEMPLATES } from '../services/greetingTemplateService';
 import { showAlert, showConfirm, showCancelAlert } from '../lib/alerts';
 import { DateRangeFilterBar, isWithinDateRange } from '../components/DateRangeFilterBar';
+import { useRegisterSubPageNav } from '../lib/subPageNav';
 
 export default function EventsList() {
   const { appUser } = useAuth();
@@ -38,7 +38,7 @@ export default function EventsList() {
   const [isCreating, setIsCreating] = useState(false);
   const [isPartnerNoticeOpen, setIsPartnerNoticeOpen] = useState(false);
   const [ownerBusinessProfile, setOwnerBusinessProfile] = useState<Partial<User> | null>(null);
-  const [activeTab, setActiveTab] = useState<'info' | 'frame' | 'categories' | 'theme' | 'einvite' | 'tables'>('info');
+  const [activeTab, setActiveTab] = useState<'info' | 'frame' | 'categories' | 'theme' | 'tables'>('info');
   
   // Event Form State
   const [newEventTitle, setNewEventTitle] = useState('');
@@ -253,7 +253,18 @@ export default function EventsList() {
 
   const closeEventModal = (showCancel = false) => {
     setIsCreating(false);
-    if (location.pathname !== '/auth/login/events') {
+    const stateReturnTo = (location.state as { returnTo?: string } | null)?.returnTo;
+    const fallbackReturnTo =
+      editingEventId &&
+      (location.pathname.endsWith('/info') ||
+        location.pathname.endsWith('/tables') ||
+        location.pathname.endsWith('/rsvp-theme'))
+        ? `/auth/login/events/${editingEventId}`
+        : undefined;
+    const returnTo = stateReturnTo || fallbackReturnTo;
+    if (returnTo) {
+      navigate(returnTo, { replace: true });
+    } else if (location.pathname !== '/auth/login/events') {
       navigate('/auth/login/events');
     }
     if (showCancel) {
@@ -261,7 +272,10 @@ export default function EventsList() {
     }
   };
 
-  const populateEditModal = (event: EventRecord, initialTab: 'info' | 'tables' = 'info') => {
+  const populateEditModal = (
+    event: EventRecord,
+    initialTab: 'info' | 'frame' | 'categories' | 'theme' | 'tables' = 'categories'
+  ) => {
     setEditingEventId(event.id || null);
     setNewEventTitle(event.title);
     setNewEventCoupleName(event.coupleName || '');
@@ -373,7 +387,10 @@ export default function EventsList() {
     }
   };
 
-  const openEditModal = (event: EventRecord, initialTab: 'info' | 'tables' = 'info') => {
+  const openEditModal = (
+    event: EventRecord,
+    initialTab: 'info' | 'frame' | 'categories' | 'theme' | 'tables' = 'categories'
+  ) => {
     if (appUser?.role !== 'superadmin' && isEventInactiveOrExpired(event)) {
       showAlert(
         'Acara Terkunci',
@@ -384,7 +401,15 @@ export default function EventsList() {
     }
     populateEditModal(event, initialTab);
     if (event.id) {
-      navigate(initialTab === 'tables' ? `/auth/login/events/${event.id}/tables` : `/auth/login/events/${event.id}/edit`);
+      navigate(
+        initialTab === 'tables'
+          ? `/auth/login/events/${event.id}/tables`
+          : initialTab === 'info'
+          ? `/auth/login/events/${event.id}/info`
+          : initialTab === 'theme'
+          ? `/auth/login/events/${event.id}/rsvp-theme`
+          : `/auth/login/events/${event.id}/edit`
+      );
     }
   }; // Used the same modal
 
@@ -429,8 +454,20 @@ export default function EventsList() {
         }
         setIsCreating(true);
       }
-    } else if (routeEventId && (path.endsWith('/edit') || path.endsWith('/tables'))) {
-      const targetTab = path.endsWith('/tables') ? 'tables' : 'info';
+    } else if (
+      routeEventId &&
+      (path.endsWith('/edit') ||
+        path.endsWith('/tables') ||
+        path.endsWith('/info') ||
+        path.endsWith('/rsvp-theme'))
+    ) {
+      const targetTab: 'info' | 'categories' | 'theme' | 'tables' = path.endsWith('/tables')
+        ? 'tables'
+        : path.endsWith('/info')
+        ? 'info'
+        : path.endsWith('/rsvp-theme')
+        ? 'theme'
+        : 'categories';
       const found = events.find(ev => ev.id === routeEventId);
       if (found) {
         if (appUser?.role !== 'superadmin' && isEventInactiveOrExpired(found)) {
@@ -447,6 +484,15 @@ export default function EventsList() {
           populateEditModal(found, targetTab);
         } else if (path.endsWith('/tables') && activeTab !== 'tables') {
           setActiveTab('tables');
+        } else if (path.endsWith('/info') && activeTab !== 'info') {
+          setActiveTab('info');
+        } else if (path.endsWith('/rsvp-theme') && activeTab !== 'theme') {
+          setActiveTab('theme');
+        } else if (
+          path.endsWith('/edit') &&
+          (activeTab === 'info' || activeTab === 'tables' || activeTab === 'theme')
+        ) {
+          setActiveTab('categories');
         }
       }
     } else if (path === '/auth/login/events' && isCreating) {
@@ -873,7 +919,15 @@ export default function EventsList() {
           ev.id === editingEventId ? { ...ev, ...payload, updatedAt: new Date() } : ev
         ));
         setIsCreating(false);
-        navigate('/auth/login/events', { replace: true });
+        const stateReturnTo = (location.state as { returnTo?: string } | null)?.returnTo;
+        const fallbackReturnTo =
+          location.pathname.endsWith('/info') ||
+          location.pathname.endsWith('/tables') ||
+          location.pathname.endsWith('/rsvp-theme')
+            ? `/auth/login/events/${editingEventId}`
+            : undefined;
+        const returnTo = stateReturnTo || fallbackReturnTo;
+        navigate(returnTo || '/auth/login/events', { replace: true });
         showAlert('Berhasil', 'Acara berhasil diperbarui!', 'success');
       } else {
         payload.status = 'published';
@@ -1200,15 +1254,61 @@ export default function EventsList() {
     startDate !== '' ||
     endDate !== '';
 
+  const hasActiveEventSubView = isCreating || isPartnerNoticeOpen || Boolean(eventToDelete);
+  const standaloneSection = routeEventId
+    ? location.pathname.endsWith('/info')
+      ? 'info'
+      : location.pathname.endsWith('/tables')
+      ? 'tables'
+      : location.pathname.endsWith('/rsvp-theme')
+      ? 'theme'
+      : null
+    : null;
+  const isEventRouteSubPage =
+    location.pathname.endsWith('/events/add') ||
+    location.pathname.endsWith('/edit') ||
+    location.pathname.endsWith('/info') ||
+    location.pathname.endsWith('/tables') ||
+    location.pathname.endsWith('/rsvp-theme');
+  const eventsSubPageLabel = isCreating
+    ? isEventRouteSubPage
+      ? ''
+      : editingEventId
+      ? 'Edit Acara'
+      : 'Buat Acara Baru'
+    : isPartnerNoticeOpen
+    ? 'Verifikasi Partner Guestly'
+    : eventToDelete
+    ? 'Konfirmasi Hapus Acara'
+    : '';
+
+  useRegisterSubPageNav(
+    hasActiveEventSubView,
+    'events-list-subpage',
+    eventsSubPageLabel,
+    () => {
+      if (isCreating) {
+        closeEventModal(false);
+      } else if (isPartnerNoticeOpen) {
+        setIsPartnerNoticeOpen(false);
+      } else if (eventToDelete) {
+        setEventToDelete(null);
+        showCancelAlert('Penghapusan acara telah dibatalkan.');
+      }
+    }
+  );
+
   return (
     <div className="space-y-4">
-      {appUser?.role === 'staff' && (
-        <p className="text-sm text-gray-500">
-          Anda masuk sebagai <span className="font-semibold text-indigo-600">{getRoleLabel(appUser.role, appUser.staffType)}</span>. Hanya menampilkan acara yang ditugaskan kepada Anda.
-        </p>
-      )}
+      {!hasActiveEventSubView && (
+        <>
+          {appUser?.role === 'staff' && (
+            <p className="text-sm text-gray-500">
+              Anda masuk sebagai <span className="font-semibold text-indigo-600">{getRoleLabel(appUser.role, appUser.staffType)}</span>. Hanya menampilkan acara yang ditugaskan kepada Anda.
+            </p>
+          )}
 
-      {/* Unified Filter Box: Row 1 Rentang Tgl Acara | Row 2 Search, Status & Limit */}
+          {/* Unified Filter Box: Row 1 Rentang Tgl Acara | Row 2 Search, Status & Limit */}
       <div className="bg-white rounded-xl border border-gray-200 shadow-xs p-2.5 sm:p-3">
         <DateRangeFilterBar
           label="Rentang Tgl Acara"
@@ -1308,78 +1408,86 @@ export default function EventsList() {
         </div>
       )}
 
-      {/* Modal Notification when Partner Business is not yet registered by Super Admin */}
-      <Modal
-        isOpen={isPartnerNoticeOpen}
-        onClose={() => setIsPartnerNoticeOpen(false)}
-        title="Verifikasi Partner Guestly Diperlukan"
-      >
-        <div className="space-y-4">
-          <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3">
-            <div className="p-2 bg-amber-100 text-amber-700 rounded-lg shrink-0">
-              <Building2 className="w-6 h-6" />
-            </div>
-            <div className="space-y-1.5 text-sm text-amber-950">
-              <div className="font-bold">Data Usaha Partner Belum Didaftarkan oleh Super Admin</div>
-              <p className="text-xs text-amber-900 leading-relaxed">
-                Sesuai kebijakan <strong>Partner Guestly</strong>, sebelum membuat acara baru (<em>Create Event</em>), data resmi usaha Anda meliputi <strong>Nama Usaha</strong> dan <strong>Alamat Lengkap Usaha</strong> wajib didaftarkan serta diverifikasi oleh <strong>Super Admin Guestly</strong>.
-              </p>
-            </div>
-          </div>
+        </>
+      )}
 
-          <div className="bg-gray-50 p-3.5 rounded-lg border border-gray-200 text-xs text-gray-700 space-y-1.5">
-            <div className="font-semibold text-gray-900">Status Data Usaha Saat Ini:</div>
-            <div className="flex justify-between">
-              <span className="text-gray-500">Nama Usaha:</span>
-              <span className="font-semibold text-gray-900">
-                {(ownerBusinessProfile?.businessName || appUser?.businessName || '').trim() || 'Belum Terdaftar'}
-              </span>
+      {isPartnerNoticeOpen && !isCreating && (
+        <div className="bg-white rounded-xl border border-gray-200 shadow-xs p-5 sm:p-6 max-w-2xl mx-auto">
+          <div className="space-y-4">
+            <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-3">
+              <div className="p-2 bg-amber-100 text-amber-700 rounded-lg shrink-0">
+                <Building2 className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5 text-sm text-amber-950">
+                <div className="font-bold">Data Usaha Partner Belum Didaftarkan oleh Super Admin</div>
+                <p className="text-xs text-amber-900 leading-relaxed">
+                  Sesuai kebijakan <strong>Partner Guestly</strong>, sebelum membuat acara baru (<em>Create Event</em>), data resmi usaha Anda meliputi <strong>Nama Usaha</strong> dan <strong>Alamat Lengkap Usaha</strong> wajib didaftarkan serta diverifikasi oleh <strong>Super Admin Guestly</strong>.
+                </p>
+              </div>
             </div>
-            <div className="flex justify-between">
-              <span className="text-gray-500">Alamat Lengkap Usaha:</span>
-              <span className="font-semibold text-red-600">
-                {(ownerBusinessProfile?.businessAddress || appUser?.businessAddress || '').trim() || 'Belum Didaftarkan oleh Super Admin'}
-              </span>
-            </div>
-          </div>
 
-          <div className="flex justify-end pt-3 border-t border-gray-100">
-            <button
-              type="button"
-              onClick={() => setIsPartnerNoticeOpen(false)}
-              className="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 text-sm font-medium"
-            >
-              Mengerti
-            </button>
+            <div className="bg-gray-50 p-3.5 rounded-lg border border-gray-200 text-xs text-gray-700 space-y-1.5">
+              <div className="font-semibold text-gray-900">Status Data Usaha Saat Ini:</div>
+              <div className="flex justify-between">
+                <span className="text-gray-500">Nama Usaha:</span>
+                <span className="font-semibold text-gray-900">
+                  {(ownerBusinessProfile?.businessName || appUser?.businessName || '').trim() || 'Belum Terdaftar'}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-500">Alamat Lengkap Usaha:</span>
+                <span className="font-semibold text-red-600">
+                  {(ownerBusinessProfile?.businessAddress || appUser?.businessAddress || '').trim() || 'Belum Didaftarkan oleh Super Admin'}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-3 border-t border-gray-100">
+              <button
+                type="button"
+                onClick={() => setIsPartnerNoticeOpen(false)}
+                className="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 text-sm font-medium cursor-pointer"
+              >
+                Mengerti
+              </button>
+            </div>
           </div>
         </div>
-      </Modal>
+      )}
 
-      <Modal
-        isOpen={isCreating}
-        onClose={closeEventModal}
-        title={editingEventId ? "Edit Acara" : "Buat Acara Baru"}
-        maxWidth="max-w-5xl"
-      >
+      {isCreating && (
+        <div className="bg-white rounded-xl border border-gray-200 shadow-xs p-5 sm:p-6">
+        {!standaloneSection && (
         <div className="mb-6 border-b border-gray-200 overflow-x-auto">
           <nav className="-mb-px flex space-x-5" aria-label="Tabs">
+            {!editingEventId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('info');
+                }}
+                className={`${activeTab === 'info' ? 'border-indigo-500 text-indigo-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'} whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm transition-colors cursor-pointer`}
+              >
+                Info Acara
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
-                setActiveTab('info');
-                if (editingEventId && location.pathname.endsWith('/tables')) {
+                setActiveTab('categories');
+                if (editingEventId && !location.pathname.endsWith('/edit')) {
                   navigate(`/auth/login/events/${editingEventId}/edit`, { replace: true });
                 }
               }}
-              className={`${activeTab === 'info' ? 'border-indigo-500 text-indigo-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'} whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm transition-colors cursor-pointer`}
+              className={`${activeTab === 'categories' ? 'border-indigo-500 text-indigo-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'} whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm transition-colors cursor-pointer`}
             >
-              Info Acara
+              Kategori &amp; Sesi
             </button>
             <button
               type="button"
               onClick={() => {
                 setActiveTab('frame');
-                if (editingEventId && location.pathname.endsWith('/tables')) {
+                if (editingEventId && !location.pathname.endsWith('/edit')) {
                   navigate(`/auth/login/events/${editingEventId}/edit`, { replace: true });
                 }
               }}
@@ -1388,61 +1496,35 @@ export default function EventsList() {
               <Monitor className="w-4 h-4 text-indigo-600" />
               <span>Layar Sapa</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('categories');
-                if (editingEventId && location.pathname.endsWith('/tables')) {
-                  navigate(`/auth/login/events/${editingEventId}/edit`, { replace: true });
-                }
-              }}
-              className={`${activeTab === 'categories' ? 'border-indigo-500 text-indigo-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'} whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm transition-colors cursor-pointer`}
-            >
-              Kategori & Sesi
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('theme');
-                if (editingEventId && location.pathname.endsWith('/tables')) {
-                  navigate(`/auth/login/events/${editingEventId}/edit`, { replace: true });
-                }
-              }}
-              className={`${activeTab === 'theme' ? 'border-indigo-500 text-indigo-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'} whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm transition-colors cursor-pointer`}
-            >
-              Tema RSVP
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('einvite');
-                if (editingEventId && location.pathname.endsWith('/tables')) {
-                  navigate(`/auth/login/events/${editingEventId}/edit`, { replace: true });
-                }
-              }}
-              className={`${activeTab === 'einvite' ? 'border-indigo-500 text-indigo-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'} whitespace-nowrap py-3 px-1 border-b-2 font-semibold text-sm transition-colors flex items-center gap-1.5 cursor-pointer`}
-            >
-              <Sparkles className="w-4 h-4 text-indigo-600" />
-              <span>E-Invitation</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('tables');
-                if (editingEventId && !location.pathname.endsWith('/tables')) {
-                  navigate(`/auth/login/events/${editingEventId}/tables`, { replace: true });
-                }
-              }}
-              className={`${activeTab === 'tables' ? 'border-amber-500 text-amber-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'} whitespace-nowrap py-3 px-1 border-b-2 font-semibold text-sm transition-colors flex items-center gap-1.5 cursor-pointer`}
-            >
-              <Crown className="w-4 h-4 text-amber-500" />
-              <span>Manajemen Meja</span>
-              <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded-full bg-amber-100 text-amber-800 border border-amber-200">
-                Beta
-              </span>
-            </button>
+            {!editingEventId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('theme');
+                }}
+                className={`${activeTab === 'theme' ? 'border-indigo-500 text-indigo-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'} whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm transition-colors cursor-pointer`}
+              >
+                Tema RSVP
+              </button>
+            )}
+            {!editingEventId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('tables');
+                }}
+                className={`${activeTab === 'tables' ? 'border-amber-500 text-amber-700' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'} whitespace-nowrap py-3 px-1 border-b-2 font-semibold text-sm transition-colors flex items-center gap-1.5 cursor-pointer`}
+              >
+                <Crown className="w-4 h-4 text-amber-500" />
+                <span>Manajemen Meja</span>
+                <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                  Beta
+                </span>
+              </button>
+            )}
           </nav>
         </div>
+        )}
 
         <div className="space-y-6">
           {activeTab === 'info' && (
@@ -1680,299 +1762,6 @@ export default function EventsList() {
             </div>
           )}
 
-          {activeTab === 'einvite' && (
-            <div className="space-y-5">
-              {/* Template Selection Section */}
-              <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h4 className="text-sm font-bold text-slate-900">
-                      1. Pilih Template Kartu E-Invitation
-                    </h4>
-                    <p className="text-xs text-slate-500">
-                      Pilih desain template undangan digital dari katalog sistem atau sesuaikan dengan tema acara Anda.
-                    </p>
-                  </div>
-                  {appUser?.role === 'superadmin' && (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setIsQuickUploadingTemplate(!isQuickUploadingTemplate)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors cursor-pointer"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Upload Template Baru</span>
-                      </button>
-                      <Link
-                        to="/auth/login/admin/e-invitation-templates"
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors"
-                      >
-                        <span>Kelola Katalog</span>
-                      </Link>
-                    </div>
-                  )}
-                </div>
-
-                {/* Quick Upload Form for Super Admin */}
-                {appUser?.role === 'superadmin' && isQuickUploadingTemplate && (
-                  <div className="p-3.5 bg-white border border-indigo-200 rounded-xl space-y-3">
-                    <div className="text-xs font-bold text-indigo-900">
-                      Upload Cepat Template E-Invitation Baru
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-gray-700 mb-1">
-                        Nama Template *
-                      </label>
-                      <input
-                        type="text"
-                        value={quickTemplateName}
-                        onChange={(e) => setQuickTemplateName(e.target.value)}
-                        className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-xs"
-                        placeholder="Contoh: Card 1 - Blush Floral Arch"
-                      />
-                    </div>
-                    <MediaUploader
-                      category="E-Invitation"
-                      maxSize={15 * 1024 * 1024}
-                      allowedMimeTypes={['image/png', 'image/jpeg', 'image/webp']}
-                      defaultValue={quickTemplateUrl || undefined}
-                      onUploadSuccess={(data) => {
-                        setQuickTemplateUrl(data.url);
-                        setQuickTemplateKey(data.key);
-                      }}
-                      onUploadError={(err) => showAlert('Gagal Upload', err, 'error')}
-                    />
-                    <div className="flex justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setIsQuickUploadingTemplate(false)}
-                        className="px-3 py-1.5 text-xs font-medium text-gray-600 bg-gray-100 rounded-lg hover:bg-gray-200"
-                      >
-                        Batal
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          if (!quickTemplateName.trim() || !quickTemplateUrl.trim()) {
-                            showAlert('Peringatan', 'Nama dan file gambar template wajib diisi.', 'warning');
-                            return;
-                          }
-                          const newTpl: EInviteTemplate = {
-                            id: `tpl-${Date.now().toString(36)}`,
-                            name: quickTemplateName.trim(),
-                            imageUrl: quickTemplateUrl.trim(),
-                            r2Key: quickTemplateKey || undefined,
-                            primaryColor: '#153B31',
-                            accentColor: '#C98583',
-                            guestBoxBg: '#F3E4E2',
-                            footerColor: '#C27D7A',
-                            isDefault: false,
-                            createdAt: new Date().toISOString(),
-                          };
-                          const updated = [...eInviteTemplates, newTpl];
-                          await eInviteTemplateService.saveTemplates(updated);
-                          setEInviteTemplates(updated);
-                          setSelectedEInviteTemplateId(newTpl.id);
-                          setSelectedEInviteTemplateUrl(newTpl.imageUrl);
-                          setQuickTemplateName('');
-                          setQuickTemplateUrl('');
-                          setQuickTemplateKey('');
-                          setIsQuickUploadingTemplate(false);
-                          showAlert('Berhasil', 'Template baru berhasil ditambahkan ke katalog!', 'success');
-                        }}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg cursor-pointer"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Simpan & Gunakan Template</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Template Selector Grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  {eInviteTemplates.map((tpl) => {
-                    const isSelected = selectedEInviteTemplateId === tpl.id;
-                    return (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedEInviteTemplateId(tpl.id);
-                          setSelectedEInviteTemplateUrl(tpl.imageUrl || '');
-                        }}
-                        className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
-                          isSelected
-                            ? 'bg-white border-indigo-600 ring-2 ring-indigo-500/20 shadow-xs'
-                            : 'bg-white/70 border-slate-200 hover:bg-white'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="text-xs font-bold text-slate-800 truncate">
-                            {tpl.name}
-                          </span>
-                          {isSelected && (
-                            <span className="w-4 h-4 rounded-full bg-indigo-600 text-white flex items-center justify-center shrink-0">
-                              <Check className="w-2.5 h-2.5" />
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1.5 mt-2">
-                          <span
-                            className="w-3 h-3 rounded-full border border-gray-300"
-                            style={{ backgroundColor: tpl.primaryColor || '#153B31' }}
-                          />
-                          <span
-                            className="w-3 h-3 rounded-full border border-gray-300"
-                            style={{ backgroundColor: tpl.accentColor || '#C98583' }}
-                          />
-                          <span
-                            className="w-3 h-3 rounded-full border border-gray-300"
-                            style={{ backgroundColor: tpl.footerColor || '#C27D7A' }}
-                          />
-                          <span className="text-[10px] text-slate-400 ml-auto">
-                            {tpl.imageUrl ? 'Katalog Kustom' : 'Bawaan'}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Dynamic Variables Form */}
-              <div className="space-y-4 border border-slate-200 rounded-xl p-4 sm:p-5 bg-white shadow-2xs">
-                <div className="border-b border-slate-100 pb-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h4 className="text-sm font-bold text-slate-900">
-                      2. Pengaturan Teks &amp; Mode Kartu E-Invitation
-                    </h4>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Data mempelai, tanggal, jam, lokasi gedung, alamat, link Google Maps, dan foto diambil otomatis dari <strong>Tab Info Acara</strong>.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('info')}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors cursor-pointer shrink-0"
-                  >
-                    <Edit className="w-3.5 h-3.5" />
-                    <span>Ubah Data di Info Acara</span>
-                  </button>
-                </div>
-
-                {/* Row 1: Judul Atas Kartu & Mode Tampilan */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-xs font-semibold text-slate-700">
-                        Judul Atas Kartu
-                      </label>
-                      <span className="text-[10px] font-mono text-slate-400">Header</span>
-                    </div>
-                    <input
-                      type="text"
-                      value={eInviteHeaderText}
-                      onChange={(e) => setEInviteHeaderText(e.target.value)}
-                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-indigo-500 focus:border-indigo-500"
-                      placeholder="THE WEDDING OF"
-                    />
-                  </div>
-
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-xs font-semibold text-slate-700">
-                        Mode Tampilan Halaman Link Tamu
-                      </label>
-                      <span className="text-[10px] font-mono text-slate-400">Layout</span>
-                    </div>
-                    <select
-                      value={eInviteMode}
-                      onChange={(e) => setEInviteMode(e.target.value as 'full' | 'compact')}
-                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:ring-indigo-500 focus:border-indigo-500"
-                    >
-                      <option value="full">Lengkap (Kartu E-Invitation + Form RSVP)</option>
-                      <option value="compact">Ringkas (Fokus Kartu E-Invitation &amp; QR Saja)</option>
-                    </select>
-                  </div>
-                </div>
-
-                {/* Row 2: Kalimat Undangan & Teks Penutup Footer */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-xs font-semibold text-slate-700">
-                        Kalimat Undangan di Bawah Nama Tamu
-                      </label>
-                      <span className="text-[10px] font-mono text-slate-400">Greeting</span>
-                    </div>
-                    <input
-                      type="text"
-                      value={eInviteGreetingText}
-                      onChange={(e) => setEInviteGreetingText(e.target.value)}
-                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-indigo-500 focus:border-indigo-500"
-                      placeholder="Dengan hormat, kami mengundang Bapak/Ibu/Saudara/i..."
-                    />
-                  </div>
-
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-xs font-semibold text-slate-700">
-                        Teks Penutup Footer Kartu
-                      </label>
-                      <span className="text-[10px] font-mono text-slate-400">Footer</span>
-                    </div>
-                    <input
-                      type="text"
-                      value={eInviteFooterText}
-                      onChange={(e) => setEInviteFooterText(e.target.value)}
-                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-indigo-500 focus:border-indigo-500"
-                      placeholder="ATAS KEHADIRAN DAN DOA RESTUNYA"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Live Preview inside Tab */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
-                    3. Pratinjau Langsung Kartu E-Invitation (16:9)
-                  </span>
-                  <span className="text-[11px] text-slate-400">
-                    Tersinkronisasi otomatis dengan Tab Info Acara
-                  </span>
-                </div>
-                <EInvitationCard
-                  template={
-                    eInviteTemplates.find((t) => t.id === selectedEInviteTemplateId) ||
-                    DEFAULT_EINVITE_TEMPLATES[0]
-                  }
-                  event={{
-                    title: newEventTitle || 'The Wedding Of Rizky & Aulia',
-                    coupleName: newEventCoupleName || 'Rizky & Aulia',
-                    date: newEventDate || '2026-12-15',
-                    time: newEventTime || '09.00 - 14.00 WIB',
-                    location: newEventLocation || 'Gedung Serbaguna Graha Anugerah',
-                    thumbnailUrl: newEventThumbnail || undefined,
-                    eInviteTemplateId: selectedEInviteTemplateId,
-                    eInviteTemplateUrl: selectedEInviteTemplateUrl,
-                    eInviteHeaderText,
-                    eInviteVenueName: newEventLocation || undefined,
-                    eInviteVenueAddress: eInviteVenueAddress || undefined,
-                    eInviteMapsUrl,
-                    eInviteGreetingText,
-                    eInviteFooterText,
-                  }}
-                  guest={{
-                    name: 'Bpk. Adi Putro & Keluarga',
-                    ticketCode: 'GUEST123456',
-                    category: 'VIP',
-                  }}
-                />
-              </div>
-            </div>
-          )}
 
           {activeTab === 'frame' && (
             <div className="space-y-5">
@@ -3106,32 +2895,39 @@ export default function EventsList() {
             {editingEventId ? "Simpan Perubahan" : "Simpan Acara"}
           </button>
         </div>
-      </Modal>
-      
-      <Modal isOpen={!!eventToDelete} onClose={() => setEventToDelete(null)} title="Konfirmasi Hapus">
-        <div className="p-4 bg-red-50 border border-red-100 rounded-lg text-red-800 mb-6">
-          <p>Apakah Anda yakin ingin menghapus acara ini? Tindakan ini tidak dapat dibatalkan.</p>
         </div>
-        <div className="flex justify-end gap-3 mt-4 pt-4 border-t border-gray-100">
-          <button 
-            type="button" 
-            onClick={() => {
-              setEventToDelete(null);
-              showCancelAlert('Penghapusan acara telah dibatalkan.');
-            }} 
-            className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50"
-          >
-            Batal
-          </button>
-          <button 
-            type="button" 
-            onClick={handleDeleteEvent}
-            className="px-4 py-2 text-sm font-medium text-white bg-red-600 border border-transparent rounded-md hover:bg-red-700"
-          >
-            Ya, Hapus
-          </button>
+      )}
+
+      {eventToDelete && !isCreating && (
+        <div className="bg-white rounded-xl border border-gray-200 shadow-xs p-5 sm:p-6 max-w-xl mx-auto">
+          <div className="p-4 bg-red-50 border border-red-100 rounded-lg text-red-800 mb-6 text-sm">
+            <p>Apakah Anda yakin ingin menghapus acara ini? Tindakan ini tidak dapat dibatalkan.</p>
+          </div>
+
+          <div className="flex justify-end gap-3 pt-4 border-t border-gray-100">
+            <button
+              type="button"
+              onClick={() => {
+                setEventToDelete(null);
+                showCancelAlert('Penghapusan acara telah dibatalkan.');
+              }}
+              className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 cursor-pointer"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              onClick={handleDeleteEvent}
+              className="px-4 py-2 text-sm font-medium text-white bg-red-600 border border-transparent rounded-md hover:bg-red-700 cursor-pointer"
+            >
+              Ya, Hapus
+            </button>
+          </div>
         </div>
-      </Modal>
+      )}
+
+      {!hasActiveEventSubView && (
+        <>
       
       {loading ? (
         <div className="bg-white p-8 text-center rounded-xl shadow-xs border border-gray-200">
@@ -3461,6 +3257,8 @@ export default function EventsList() {
           </>
           )}
         </div>
+      )}
+        </>
       )}
     </div>
   );

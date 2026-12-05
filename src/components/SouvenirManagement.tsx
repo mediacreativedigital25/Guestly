@@ -36,6 +36,7 @@ import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { Link } from 'react-router-dom';
+import { useRegisterSubPageNav } from '../lib/subPageNav';
 
 interface SouvenirManagementProps {
   eventId: string;
@@ -78,6 +79,28 @@ export default function SouvenirManagement({
   const [isBatchQrModalOpen, setIsBatchQrModalOpen] = useState(false);
   const [batchQrInitialItem, setBatchQrInitialItem] = useState<SouvenirItem | null>(null);
   const [selectedSouvenir, setSelectedSouvenir] = useState<SouvenirItem | null>(null);
+
+  const souvenirSubPageLabel = isAddModalOpen
+    ? 'Tambah Jenis Souvenir'
+    : isEditModalOpen
+    ? 'Ubah Data Souvenir'
+    : isAuditModalOpen && selectedSouvenir
+    ? 'Hitung Fisik (Stock Opname)'
+    : isBatchQrModalOpen
+    ? 'QR Batch & Stiker Souvenir'
+    : '';
+
+  useRegisterSubPageNav(
+    Boolean(souvenirSubPageLabel),
+    'souvenir-subpage',
+    souvenirSubPageLabel,
+    () => {
+      setIsAddModalOpen(false);
+      setIsEditModalOpen(false);
+      setIsAuditModalOpen(false);
+      setIsBatchQrModalOpen(false);
+    }
+  );
 
   // Form states
   const [formName, setFormName] = useState('');
@@ -736,10 +759,15 @@ export default function SouvenirManagement({
   const paginatedDistGuests = filteredGuests.slice(distStartIndex, distEndIndex);
   const hasDistFilter = guestSearch.trim() !== '' || statusFilter !== 'all' || categoryFilter !== 'all';
 
+  const hasActiveSouvenirSubPage =
+    isAddModalOpen || isEditModalOpen || (isAuditModalOpen && Boolean(selectedSouvenir)) || isBatchQrModalOpen;
+
   return (
     <div className="space-y-4">
-      {/* Top Status Strip: Audit Sinkronisasi Fisik & Sistem */}
-      <div className="bg-white rounded-xl border border-gray-200 shadow-xs p-3.5 sm:p-4 flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
+      {!hasActiveSouvenirSubPage && (
+        <>
+          {/* Top Status Strip: Audit Sinkronisasi Fisik & Sistem */}
+          <div className="bg-white rounded-xl border border-gray-200 shadow-xs p-3.5 sm:p-4 flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
         <div className="flex items-start gap-3 min-w-0">
           <div
             className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
@@ -1557,19 +1585,16 @@ export default function SouvenirManagement({
           )}
         </div>
       )}
+        </>
+      )}
 
-      {/* MODAL: TAMBAH SOUVENIR */}
+      {/* HALAMAN: TAMBAH SOUVENIR */}
       {isAddModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-          <div className="bg-white rounded-xl shadow-xl max-w-md w-full p-6 animate-scale-in">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="text-lg font-semibold text-gray-900">Tambah Jenis Souvenir</h3>
-              <button 
-                onClick={() => setIsAddModalOpen(false)}
-                className="text-gray-400 hover:text-gray-600"
-              >
-                <X className="w-5 h-5" />
-              </button>
+        <div className="space-y-4">
+          <div className="bg-white rounded-xl border border-gray-200 shadow-xs max-w-2xl p-5 sm:p-6">
+            <div className="mb-4 pb-3 border-b border-gray-100">
+              <h3 className="text-base sm:text-lg font-bold text-gray-900">Tambah Jenis Souvenir</h3>
+              <p className="text-xs text-gray-500 mt-0.5">Daftarkan jenis souvenir baru beserta stok fisik awal.</p>
             </div>
 
             <form onSubmit={handleCreateSouvenir} className="space-y-4">
@@ -1637,14 +1662,14 @@ export default function SouvenirManagement({
                     setIsAddModalOpen(false);
                     showCancelAlert('Penambahan souvenir baru telah dibatalkan.');
                   }}
-                  className="px-4 py-2 text-sm text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors"
+                  className="px-4 py-2 text-sm text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors cursor-pointer"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="px-4 py-2 text-sm text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-sm transition-colors font-medium disabled:opacity-50"
+                  className="px-4 py-2 text-sm text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-sm transition-colors font-medium disabled:opacity-50 cursor-pointer"
                 >
                   {isSubmitting ? 'Menyimpan...' : 'Simpan Souvenir'}
                 </button>
@@ -1654,18 +1679,13 @@ export default function SouvenirManagement({
         </div>
       )}
 
-      {/* MODAL: EDIT SOUVENIR */}
+      {/* HALAMAN: EDIT SOUVENIR */}
       {isEditModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-          <div className="bg-white rounded-xl shadow-xl max-w-md w-full p-6 animate-scale-in">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="text-lg font-semibold text-gray-900">Ubah Data Souvenir</h3>
-              <button 
-                onClick={() => setIsEditModalOpen(false)}
-                className="text-gray-400 hover:text-gray-600"
-              >
-                <X className="w-5 h-5" />
-              </button>
+        <div className="space-y-4">
+          <div className="bg-white rounded-xl border border-gray-200 shadow-xs max-w-2xl p-5 sm:p-6">
+            <div className="mb-4 pb-3 border-b border-gray-100">
+              <h3 className="text-base sm:text-lg font-bold text-gray-900">Ubah Data Souvenir</h3>
+              <p className="text-xs text-gray-500 mt-0.5">Perbarui nama, target kategori, atau stok awal souvenir.</p>
             </div>
 
             <form onSubmit={handleUpdateSouvenir} className="space-y-4">
@@ -1730,14 +1750,14 @@ export default function SouvenirManagement({
                     setIsEditModalOpen(false);
                     showCancelAlert('Perubahan data souvenir telah dibatalkan.');
                   }}
-                  className="px-4 py-2 text-sm text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors"
+                  className="px-4 py-2 text-sm text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors cursor-pointer"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="px-4 py-2 text-sm text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-sm transition-colors font-medium disabled:opacity-50"
+                  className="px-4 py-2 text-sm text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-sm transition-colors font-medium disabled:opacity-50 cursor-pointer"
                 >
                   {isSubmitting ? 'Menyimpan...' : 'Perbarui'}
                 </button>
@@ -1747,21 +1767,13 @@ export default function SouvenirManagement({
         </div>
       )}
 
-      {/* MODAL: STOCK OPNAME / AUDIT FISIK VS SISTEM */}
+      {/* HALAMAN: STOCK OPNAME / AUDIT FISIK VS SISTEM */}
       {isAuditModalOpen && selectedSouvenir && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-          <div className="bg-white rounded-xl shadow-xl max-w-lg w-full p-6 animate-scale-in">
-            <div className="flex justify-between items-center mb-4">
-              <div>
-                <h3 className="text-lg font-semibold text-gray-900">Hitung Fisik (Stock Opname)</h3>
-                <p className="text-xs text-gray-500">Souvenir: <strong>{selectedSouvenir.name}</strong></p>
-              </div>
-              <button 
-                onClick={() => setIsAuditModalOpen(false)}
-                className="text-gray-400 hover:text-gray-600"
-              >
-                <X className="w-5 h-5" />
-              </button>
+        <div className="space-y-4">
+          <div className="bg-white rounded-xl border border-gray-200 shadow-xs max-w-2xl p-5 sm:p-6">
+            <div className="mb-4 pb-3 border-b border-gray-100">
+              <h3 className="text-base sm:text-lg font-bold text-gray-900">Hitung Fisik (Stock Opname)</h3>
+              <p className="text-xs text-gray-500 mt-0.5">Souvenir: <strong>{selectedSouvenir.name}</strong></p>
             </div>
 
             <form onSubmit={handleSaveAudit} className="space-y-4">
@@ -1786,8 +1798,8 @@ export default function SouvenirManagement({
                       : 'text-amber-600'
                   }`}>
                     {auditPhysicalCount - selectedSouvenir.remainingStock === 0 
-                      ? '🟢 Cocok (0 Selisih)' 
-                      : `⚠️ Selisih: ${auditPhysicalCount - selectedSouvenir.remainingStock > 0 ? '+' : ''}${auditPhysicalCount - selectedSouvenir.remainingStock} pcs`}
+                      ? 'Cocok (0 Selisih)' 
+                      : `Selisih: ${auditPhysicalCount - selectedSouvenir.remainingStock > 0 ? '+' : ''}${auditPhysicalCount - selectedSouvenir.remainingStock} pcs`}
                   </p>
                 </div>
               </div>
@@ -1862,14 +1874,14 @@ export default function SouvenirManagement({
                     setIsAuditModalOpen(false);
                     showCancelAlert('Pemeriksaan stok fisik (Stock Opname) telah dibatalkan.');
                   }}
-                  className="px-4 py-2 text-sm text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors"
+                  className="px-4 py-2 text-sm text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors cursor-pointer"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="px-4 py-2 text-sm text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-sm transition-colors font-medium disabled:opacity-50"
+                  className="px-4 py-2 text-sm text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-sm transition-colors font-medium disabled:opacity-50 cursor-pointer"
                 >
                   {isSubmitting ? 'Menyimpan...' : 'Simpan Hasil Audit'}
                 </button>
@@ -1879,22 +1891,27 @@ export default function SouvenirManagement({
         </div>
       )}
 
-      {/* MODAL: QR BATCH SOUVENIR & CETAK STIKER */}
-      <SouvenirBatchQrModal
-        isOpen={isBatchQrModalOpen}
-        onClose={() => setIsBatchQrModalOpen(false)}
-        eventId={eventId}
-        eventTitle={event?.title}
-        souvenirs={souvenirs}
-        initialItem={batchQrInitialItem}
-        guests={guests}
-        currentOperator={currentUserName || currentUserEmail || 'Admin'}
-        isLocked={isLocked}
-        onUpdated={() => {
-          setSouvenirs(souvenirStorage.getSouvenirs(eventId, guests));
-          setLogs(souvenirStorage.getLogs(eventId));
-        }}
-      />
+      {/* HALAMAN: QR BATCH SOUVENIR & CETAK STIKER */}
+      {isBatchQrModalOpen && (
+        <div className="space-y-4">
+          <SouvenirBatchQrModal
+            isOpen={isBatchQrModalOpen}
+            inline
+            onClose={() => setIsBatchQrModalOpen(false)}
+            eventId={eventId}
+            eventTitle={event?.title}
+            souvenirs={souvenirs}
+            initialItem={batchQrInitialItem}
+            guests={guests}
+            currentOperator={currentUserName || currentUserEmail || 'Admin'}
+            isLocked={isLocked}
+            onUpdated={() => {
+              setSouvenirs(souvenirStorage.getSouvenirs(eventId, guests));
+              setLogs(souvenirStorage.getLogs(eventId));
+            }}
+          />
+        </div>
+      )}
     </div>
   );
 }

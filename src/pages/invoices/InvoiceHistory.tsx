@@ -177,7 +177,7 @@ export default function InvoiceHistory() {
               </thead>
               <tbody className="bg-white divide-y divide-gray-200">
                 {paginatedInvoices.map((inv, index) => {
-                  const vendorInfo = (inv.userId && vendorById[inv.userId]) || { name: inv.userName || 'Guestly Partner' };
+                  const vendorInfo: any = (inv.userId && vendorById[inv.userId]) || { name: inv.userName || 'Guestly Partner' };
                   
                   return (
                     <tr key={inv.id} className="hover:bg-gray-50/60 transition-colors">

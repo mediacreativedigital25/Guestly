@@ -432,7 +432,7 @@ Berikut saya lampirkan bukti transfer pembayarannya. Mohon bantu verifikasi. Ter
                 {paginatedInvoices.map((inv, index) => {
                   const isChecked = selectedInvoiceIds.includes(inv.id);
                   const isConsolidatedChild = consolidatedChildIds.has(inv.id);
-                  const vendorInfo = (inv.userId && vendorById[inv.userId]) || { name: inv.userName || 'Guestly Partner' };
+                  const vendorInfo: any = (inv.userId && vendorById[inv.userId]) || { name: inv.userName || 'Guestly Partner' };
                   const daysOld = inv.createdAt ? Math.max(0, Math.floor((Date.now() - inv.createdAt.toMillis()) / (1000 * 60 * 60 * 24))) : 0;
                   
                   return (

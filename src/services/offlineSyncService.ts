@@ -1,5 +1,5 @@
 import { supabaseDb } from '../lib/supabaseDb';
-import { EventRecord, Guest, SouvenirItem } from '../types';
+import { EventRecord, Guest, SouvenirItem, PaxAuditLog } from '../types';
 import { souvenirStorage } from './souvenirStorage';
 
 const OFFLINE_GUESTS_PREFIX = 'guestly_offline_guests_';
@@ -21,12 +21,20 @@ export interface OfflineSyncItem {
   guestName: string;
   category?: string;
   session?: string;
-  mode: 'checkin' | 'checkin_souvenir' | 'souvenir_only';
+  address?: string;
+  mode: 'checkin' | 'checkin_souvenir' | 'souvenir_only' | 'edit_pax_souvenir';
   attended: boolean;
   attendedAt: string;
   checkInStaff: string;
   checkInMethod?: 'scan' | 'manual';
+  initialPax?: number;
+  actualPax?: number;
+  paxDelta?: number;
+  actualSouvenirCount?: number;
+  checkInNotes?: string;
+  paxAuditLogs?: PaxAuditLog[];
   souvenirGiven: boolean;
+  souvenirCleared?: boolean;
   souvenirId?: string;
   souvenirName?: string;
   souvenirTakenAt?: string;
@@ -39,6 +47,12 @@ export interface OfflineProcessResult {
   name: string;
   category: string;
   session: string;
+  tableNumber?: string;
+  pax?: number;
+  actualPax?: number;
+  initialPax?: number;
+  paxDelta?: number;
+  actualSouvenirCount?: number;
   souvenirGiven: boolean;
   souvenirName?: string;
   guestDocId: string;
@@ -259,17 +273,43 @@ export const offlineSyncService = {
 
     if (existingIdx >= 0) {
       const prev = queue[existingIdx];
+      const prevWasGateCheckin = prev.mode === 'checkin' || prev.mode === 'checkin_souvenir';
+      const isEditModeItem = item.mode === 'edit_pax_souvenir';
+      const nextSouvenirGiven = isEditModeItem
+        ? newItem.souvenirGiven
+        : Boolean(prev.souvenirGiven || newItem.souvenirGiven);
+      const nextSouvenirCleared = isEditModeItem
+        ? Boolean(newItem.souvenirCleared ?? !newItem.souvenirGiven)
+        : newItem.souvenirGiven
+        ? false
+        : prev.souvenirCleared;
+
+      let nextMode: OfflineSyncItem['mode'] = newItem.mode;
+      if (prevWasGateCheckin) {
+        nextMode = nextSouvenirGiven ? 'checkin_souvenir' : 'checkin';
+      }
+
       queue[existingIdx] = {
         ...prev,
         ...newItem,
+        mode: nextMode,
         attended: prev.attended || newItem.attended,
         attendedAt: prev.attendedAt || newItem.attendedAt,
         checkInStaff: prev.checkInStaff || newItem.checkInStaff,
-        souvenirGiven: prev.souvenirGiven || newItem.souvenirGiven,
-        souvenirId: newItem.souvenirId || prev.souvenirId,
-        souvenirName: newItem.souvenirName || prev.souvenirName,
-        souvenirTakenAt: newItem.souvenirTakenAt || prev.souvenirTakenAt,
-        souvenirTakenBy: newItem.souvenirTakenBy || prev.souvenirTakenBy,
+        checkInMethod: prevWasGateCheckin ? (prev.checkInMethod || newItem.checkInMethod || 'scan') : (newItem.checkInMethod || prev.checkInMethod),
+        actualPax: newItem.actualPax !== undefined ? newItem.actualPax : prev.actualPax,
+        initialPax: newItem.initialPax !== undefined ? newItem.initialPax : prev.initialPax,
+        paxDelta: newItem.paxDelta !== undefined ? newItem.paxDelta : prev.paxDelta,
+        actualSouvenirCount: newItem.actualSouvenirCount !== undefined ? newItem.actualSouvenirCount : prev.actualSouvenirCount,
+        checkInNotes: newItem.checkInNotes !== undefined ? newItem.checkInNotes : prev.checkInNotes,
+        paxAuditLogs: newItem.paxAuditLogs || prev.paxAuditLogs,
+        souvenirGiven: nextSouvenirGiven,
+        souvenirCleared: nextSouvenirCleared,
+        souvenirId: nextSouvenirCleared ? undefined : (newItem.souvenirId || prev.souvenirId),
+        souvenirName: nextSouvenirCleared ? undefined : (newItem.souvenirName || prev.souvenirName),
+        souvenirTakenAt: nextSouvenirCleared ? undefined : (newItem.souvenirTakenAt || prev.souvenirTakenAt),
+        souvenirTakenBy: nextSouvenirCleared ? undefined : (newItem.souvenirTakenBy || prev.souvenirTakenBy),
+        address: newItem.address !== undefined ? newItem.address : prev.address,
       };
     } else {
       queue.push(newItem);
@@ -278,7 +318,7 @@ export const offlineSyncService = {
     this.saveSyncQueue(eventId, queue);
 
     // Broadcast immediately to same-device tabs (e.g. GreetingScreen on same laptop) — gate check-ins only
-    if (item.mode !== 'souvenir_only') {
+    if (item.mode !== 'souvenir_only' && item.mode !== 'edit_pax_souvenir') {
       broadcastLocalGreeting(eventId, {
         id: item.guestId,
         event_id: eventId,
@@ -288,6 +328,7 @@ export const offlineSyncService = {
         session: item.session,
         attended: true,
         check_in_time: item.attendedAt,
+        pax: item.actualPax,
       });
     }
 
@@ -312,17 +353,36 @@ export const offlineSyncService = {
         (g.ticketCode && queueByTicket.get(g.ticketCode.toUpperCase()));
       if (!pending) return g;
 
+      const isCleared = Boolean(pending.souvenirCleared && !pending.souvenirGiven);
+
       return {
         ...g,
         attended: g.attended || pending.attended,
         attendedAt: g.attendedAt || pending.attendedAt,
         checkInTime: g.checkInTime || pending.attendedAt,
         checkInStaff: g.checkInStaff || pending.checkInStaff,
-        souvenirTaken: g.souvenirTaken || pending.souvenirGiven,
-        souvenirId: g.souvenirId || pending.souvenirId,
-        souvenirName: g.souvenirName || pending.souvenirName,
-        souvenirTakenAt: g.souvenirTakenAt || pending.souvenirTakenAt,
-        souvenirTakenBy: g.souvenirTakenBy || pending.souvenirTakenBy,
+        checkInMethod: g.checkInMethod || pending.checkInMethod,
+        actualPax: pending.actualPax !== undefined ? pending.actualPax : g.actualPax,
+        initialPax: pending.initialPax !== undefined ? pending.initialPax : g.initialPax,
+        paxDelta: pending.paxDelta !== undefined ? pending.paxDelta : g.paxDelta,
+        actualSouvenirCount: isCleared
+          ? 0
+          : pending.actualSouvenirCount !== undefined
+          ? pending.actualSouvenirCount
+          : g.actualSouvenirCount,
+        pax: pending.actualPax !== undefined ? pending.actualPax : g.pax,
+        checkInNotes: pending.checkInNotes !== undefined ? pending.checkInNotes : g.checkInNotes,
+        paxAuditLogs: pending.paxAuditLogs || g.paxAuditLogs,
+        souvenirTaken: isCleared ? false : Boolean(g.souvenirTaken || pending.souvenirGiven),
+        souvenirId: isCleared ? undefined : (pending.souvenirId || g.souvenirId),
+        souvenirName: isCleared ? undefined : (pending.souvenirName || g.souvenirName),
+        souvenirTakenAt: isCleared ? undefined : (pending.souvenirTakenAt || g.souvenirTakenAt),
+        souvenirTakenBy: isCleared ? undefined : (pending.souvenirTakenBy || g.souvenirTakenBy),
+        souvenirQuantity: isCleared
+          ? 0
+          : pending.actualSouvenirCount !== undefined
+          ? pending.actualSouvenirCount
+          : g.souvenirQuantity,
       };
     });
   },
@@ -336,16 +396,19 @@ export const offlineSyncService = {
     currentOperator: string;
     inMemoryGuests: Guest[];
     checkInMethod?: 'scan' | 'manual';
+    customPax?: number;
+    customSouvenirCount?: number;
+    note?: string;
   }): OfflineProcessResult {
     const { eventId, ticketCode, stationMode, activeSouvenir, currentOperator, inMemoryGuests, checkInMethod = 'scan' } = params;
     const normalizedCode = ticketCode.trim().toUpperCase();
 
-    // Combine snapshot and in-memory guests
+    // Combine snapshot and in-memory guests; apply cached souvenirs first, then pending offline edits/check-ins last
     const snapshotGuests = this.getGuestsSnapshot(eventId);
     const sourceList = snapshotGuests.length >= inMemoryGuests.length ? snapshotGuests : inMemoryGuests;
-    const mergedList = souvenirStorage.mergeGuestsWithSouvenirs(
+    const mergedList = this.mergeGuestsWithPendingQueue(
       eventId,
-      this.mergeGuestsWithPendingQueue(eventId, sourceList)
+      souvenirStorage.mergeGuestsWithSouvenirs(eventId, sourceList)
     );
 
     const guest = mergedList.find(
@@ -407,6 +470,7 @@ export const offlineSyncService = {
         souvenirTakenAt: nowIso,
         souvenirId: activeSouvenir.id,
         souvenirName: activeSouvenir.name,
+        actualSouvenirCount: 1,
         souvenirQuantity: 1,
         souvenirTakenBy: currentOperator,
         updatedAt: nowIso,
@@ -423,6 +487,7 @@ export const offlineSyncService = {
         attended: true,
         attendedAt: typeof attendedAtVal === 'string' ? attendedAtVal : nowIso,
         checkInStaff: checkInStaffVal,
+        actualSouvenirCount: 1,
         souvenirGiven: true,
         souvenirId: activeSouvenir.id,
         souvenirName: activeSouvenir.name,
@@ -452,16 +517,42 @@ export const offlineSyncService = {
         throw error;
       }
 
+      const initialPaxVal = Math.max(1, Number(guest.initialPax ?? guest.pax ?? 1));
+      const actualPaxVal = params.customPax !== undefined ? Math.max(1, Number(params.customPax)) : initialPaxVal;
+      const paxDeltaVal = actualPaxVal - initialPaxVal;
+
       let souvenirGiven = false;
       let targetSouvenirName = '';
       let targetSouvenirId = '';
+      let actualSouvenirCountVal = 0;
 
       const isAlreadyTaken = guest.souvenirTaken || souvenirStorage.isGuestTaken(eventId, guestDocId);
-      if (activeSouvenir && activeSouvenir.id && !isAlreadyTaken && (activeSouvenir.remainingStock || 0) > 0) {
+      if (params.customSouvenirCount !== undefined) {
+        actualSouvenirCountVal = Math.max(0, Number(params.customSouvenirCount));
+        souvenirGiven = actualSouvenirCountVal > 0;
+        if (souvenirGiven && activeSouvenir) {
+          targetSouvenirName = activeSouvenir.name;
+          targetSouvenirId = activeSouvenir.id || '';
+        }
+      } else if (activeSouvenir && activeSouvenir.id && !isAlreadyTaken && (activeSouvenir.remainingStock || 0) > 0) {
         souvenirGiven = true;
+        actualSouvenirCountVal = 1;
         targetSouvenirName = activeSouvenir.name;
         targetSouvenirId = activeSouvenir.id;
       }
+
+      const newAuditLog: PaxAuditLog = {
+        timestamp: nowIso,
+        operator: currentOperator,
+        action: 'checkin_confirm',
+        initialPax: initialPaxVal,
+        actualPax: actualPaxVal,
+        paxDelta: paxDeltaVal,
+        initialSouvenirCount: 0,
+        actualSouvenirCount: actualSouvenirCountVal,
+        note: params.note || undefined,
+      };
+      const nextAuditLogs = [...(guest.paxAuditLogs || []), newAuditLog];
 
       this.updateGuestInSnapshot(eventId, guestDocId, {
         attended: true,
@@ -469,13 +560,20 @@ export const offlineSyncService = {
         checkInTime: nowIso,
         checkInStaff: currentOperator,
         checkInMethod,
+        pax: actualPaxVal,
+        actualPax: actualPaxVal,
+        initialPax: initialPaxVal,
+        paxDelta: paxDeltaVal,
+        actualSouvenirCount: actualSouvenirCountVal,
+        checkInNotes: params.note,
+        paxAuditLogs: nextAuditLogs,
         ...(souvenirGiven
           ? {
               souvenirTaken: true,
               souvenirTakenAt: nowIso,
               souvenirId: targetSouvenirId,
               souvenirName: targetSouvenirName,
-              souvenirQuantity: 1,
+              souvenirQuantity: actualSouvenirCountVal,
               souvenirTakenBy: currentOperator,
             }
           : {}),
@@ -494,6 +592,12 @@ export const offlineSyncService = {
         attendedAt: nowIso,
         checkInStaff: currentOperator,
         checkInMethod,
+        actualPax: actualPaxVal,
+        initialPax: initialPaxVal,
+        paxDelta: paxDeltaVal,
+        actualSouvenirCount: actualSouvenirCountVal,
+        checkInNotes: params.note,
+        paxAuditLogs: nextAuditLogs,
         souvenirGiven,
         souvenirId: souvenirGiven ? targetSouvenirId : undefined,
         souvenirName: souvenirGiven ? targetSouvenirName : undefined,
@@ -505,6 +609,12 @@ export const offlineSyncService = {
         name: guest.name,
         category: guest.category || '',
         session: guest.session || '',
+        tableNumber: guest.tableNumber,
+        pax: actualPaxVal,
+        actualPax: actualPaxVal,
+        initialPax: initialPaxVal,
+        paxDelta: paxDeltaVal,
+        actualSouvenirCount: actualSouvenirCountVal,
         souvenirGiven,
         souvenirName: targetSouvenirName,
         guestDocId,
@@ -523,12 +633,37 @@ export const offlineSyncService = {
         throw error;
       }
 
+      const initialPaxVal = Math.max(1, Number(guest.initialPax ?? guest.pax ?? 1));
+      const actualPaxVal = params.customPax !== undefined ? Math.max(1, Number(params.customPax)) : initialPaxVal;
+      const paxDeltaVal = actualPaxVal - initialPaxVal;
+      const actualSouvenirCountVal = params.customSouvenirCount !== undefined ? Number(params.customSouvenirCount) : 0;
+
+      const newAuditLog: PaxAuditLog = {
+        timestamp: nowIso,
+        operator: currentOperator,
+        action: 'checkin_confirm',
+        initialPax: initialPaxVal,
+        actualPax: actualPaxVal,
+        paxDelta: paxDeltaVal,
+        initialSouvenirCount: 0,
+        actualSouvenirCount: actualSouvenirCountVal,
+        note: params.note || undefined,
+      };
+      const nextAuditLogs = [...(guest.paxAuditLogs || []), newAuditLog];
+
       this.updateGuestInSnapshot(eventId, guestDocId, {
         attended: true,
         attendedAt: nowIso,
         checkInTime: nowIso,
         checkInStaff: currentOperator,
         checkInMethod,
+        pax: actualPaxVal,
+        actualPax: actualPaxVal,
+        initialPax: initialPaxVal,
+        paxDelta: paxDeltaVal,
+        actualSouvenirCount: actualSouvenirCountVal,
+        checkInNotes: params.note,
+        paxAuditLogs: nextAuditLogs,
         updatedAt: nowIso,
       });
 
@@ -544,6 +679,12 @@ export const offlineSyncService = {
         attendedAt: nowIso,
         checkInStaff: currentOperator,
         checkInMethod,
+        actualPax: actualPaxVal,
+        initialPax: initialPaxVal,
+        paxDelta: paxDeltaVal,
+        actualSouvenirCount: actualSouvenirCountVal,
+        checkInNotes: params.note,
+        paxAuditLogs: nextAuditLogs,
         souvenirGiven: false,
       });
 
@@ -551,6 +692,12 @@ export const offlineSyncService = {
         name: guest.name,
         category: guest.category || '',
         session: guest.session || '',
+        tableNumber: guest.tableNumber,
+        pax: actualPaxVal,
+        actualPax: actualPaxVal,
+        initialPax: initialPaxVal,
+        paxDelta: paxDeltaVal,
+        actualSouvenirCount: actualSouvenirCountVal,
         souvenirGiven: false,
         guestDocId,
         mode: 'checkin',
@@ -595,22 +742,37 @@ export const offlineSyncService = {
 
       for (const item of queue) {
         try {
-          // 1. Single direct update to Supabase guests table by primary key
+          let claimedCheckin = true;
+          let shouldSyncSouvenirMap = Boolean(item.souvenirGiven && item.souvenirName);
+
+          // 1. Atomic / safe update to Supabase guests table
           if (item.mode === 'souvenir_only') {
-            // Preserve existing gate check-in timestamp, staff, and method (Scan QR vs Manual)
+            // Preserve existing gate check-in timestamp, staff, and method, and guard against double claim
+            const claimRes = await supabaseDb.claimGuestScan(
+              item.guestId,
+              eventId,
+              {
+                souvenirTaken: true,
+                souvenirName: item.souvenirName,
+                souvenirTakenAt: item.souvenirTakenAt || item.createdAt,
+                souvenirTakenBy: item.souvenirTakenBy,
+                actualSouvenirCount: item.actualSouvenirCount ?? 1,
+              },
+              { requireNotSouvenirTaken: true }
+            );
+            if (!claimRes.claimed) {
+              console.warn(`Offline sync: souvenir already claimed on server for ${item.guestName}, skipping overwrite.`);
+              shouldSyncSouvenirMap = false;
+            }
+          } else if (item.mode === 'edit_pax_souvenir') {
             await supabaseDb.updateGuest(item.guestId, {
-              souvenirTaken: true,
-              souvenirName: item.souvenirName,
-              souvenirTakenAt: item.souvenirTakenAt || item.createdAt,
-              souvenirTakenBy: item.souvenirTakenBy,
-            });
-          } else {
-            await supabaseDb.updateGuest(item.guestId, {
-              attended: item.attended,
-              attendedAt: item.attendedAt,
-              checkInTime: item.attendedAt,
-              checkInStaff: item.checkInStaff,
-              checkInMethod: item.checkInMethod || 'scan',
+              ...(item.address !== undefined ? { address: item.address } : {}),
+              ...(item.actualPax !== undefined ? { actualPax: item.actualPax, pax: item.actualPax } : {}),
+              ...(item.initialPax !== undefined ? { initialPax: item.initialPax } : {}),
+              ...(item.paxDelta !== undefined ? { paxDelta: item.paxDelta } : {}),
+              ...(item.actualSouvenirCount !== undefined ? { actualSouvenirCount: item.actualSouvenirCount } : {}),
+              ...(item.checkInNotes !== undefined ? { checkInNotes: item.checkInNotes } : {}),
+              ...(item.paxAuditLogs ? { paxAuditLogs: item.paxAuditLogs } : {}),
               ...(item.souvenirGiven
                 ? {
                     souvenirTaken: true,
@@ -618,12 +780,73 @@ export const offlineSyncService = {
                     souvenirTakenAt: item.souvenirTakenAt,
                     souvenirTakenBy: item.souvenirTakenBy,
                   }
-                : {}),
+                : {
+                    souvenirTaken: false,
+                    souvenirName: '',
+                    souvenirTakenBy: '',
+                    souvenirTakenAt: null as any,
+                    actualSouvenirCount: 0,
+                  }),
             });
+            if (!item.souvenirGiven) {
+              await souvenirStorage.syncOfflineSouvenirRemovalToSupabase(eventId, item.guestId);
+              shouldSyncSouvenirMap = false;
+            }
+          } else {
+            const claimRes = await supabaseDb.claimGuestScan(
+              item.guestId,
+              eventId,
+              {
+                attended: item.attended,
+                attendedAt: item.attendedAt,
+                checkInTime: item.attendedAt,
+                checkInStaff: item.checkInStaff,
+                checkInMethod: item.checkInMethod || 'scan',
+                ...(item.address !== undefined ? { address: item.address } : {}),
+                ...(item.actualPax !== undefined ? { actualPax: item.actualPax, pax: item.actualPax } : {}),
+                ...(item.initialPax !== undefined ? { initialPax: item.initialPax } : {}),
+                ...(item.paxDelta !== undefined ? { paxDelta: item.paxDelta } : {}),
+                ...(item.actualSouvenirCount !== undefined ? { actualSouvenirCount: item.actualSouvenirCount } : {}),
+                ...(item.checkInNotes ? { checkInNotes: item.checkInNotes } : {}),
+                ...(item.paxAuditLogs ? { paxAuditLogs: item.paxAuditLogs } : {}),
+                ...(item.souvenirGiven
+                  ? {
+                      souvenirTaken: true,
+                      souvenirName: item.souvenirName,
+                      souvenirTakenAt: item.souvenirTakenAt,
+                      souvenirTakenBy: item.souvenirTakenBy,
+                    }
+                  : {}),
+              },
+              { requireNotAttended: true }
+            );
+
+            if (!claimRes.claimed) {
+              claimedCheckin = false;
+              console.warn(`Offline sync: guest ${item.guestName} was already checked in on server; preserving original gate check-in.`);
+              // If this device also handed out a souvenir offline, try claiming souvenir only if still unclaimed on server
+              if (item.souvenirGiven && item.souvenirName) {
+                const souvClaim = await supabaseDb.claimGuestScan(
+                  item.guestId,
+                  eventId,
+                  {
+                    souvenirTaken: true,
+                    souvenirName: item.souvenirName,
+                    souvenirTakenAt: item.souvenirTakenAt || item.createdAt,
+                    souvenirTakenBy: item.souvenirTakenBy || item.checkInStaff,
+                    actualSouvenirCount: item.actualSouvenirCount ?? 1,
+                  },
+                  { requireNotSouvenirTaken: true }
+                );
+                shouldSyncSouvenirMap = souvClaim.claimed;
+              } else {
+                shouldSyncSouvenirMap = false;
+              }
+            }
           }
 
           // 2. Also sync offline souvenir guest map & audit log to Supabase
-          if (item.souvenirGiven && item.souvenirName) {
+          if (shouldSyncSouvenirMap && item.souvenirGiven && item.souvenirName) {
             await souvenirStorage.syncOfflineSouvenirToSupabase(
               eventId,
               item.guestId,
@@ -642,7 +865,7 @@ export const offlineSyncService = {
                 guestId: item.guestId,
                 guestName: item.guestName,
                 ticketCode: item.ticketCode,
-                quantity: 1,
+                quantity: Math.max(1, Number(item.actualSouvenirCount || 1)),
                 action: 'TAKE',
                 notes:
                   item.mode === 'souvenir_only'
@@ -654,9 +877,8 @@ export const offlineSyncService = {
           }
 
           // 3. Only broadcast to Greeting Screen TV for gate check-ins within the last 25 seconds
-          // (prevents flooding the TV with old arrivals or souvenir desk hand-outs)
           const itemAgeMs = Date.now() - (new Date(item.createdAt || item.attendedAt).getTime() || 0);
-          if (item.mode !== 'souvenir_only' && itemAgeMs >= 0 && itemAgeMs <= 25000) {
+          if (claimedCheckin && item.mode !== 'souvenir_only' && item.mode !== 'edit_pax_souvenir' && itemAgeMs >= 0 && itemAgeMs <= 25000) {
             await supabaseDb.broadcastGuestArrival(eventId, {
               id: item.guestId,
               event_id: eventId,
@@ -668,6 +890,14 @@ export const offlineSyncService = {
               attended: true,
               attendedAt: item.attendedAt,
               check_in_time: item.attendedAt,
+              checkInStaff: item.checkInStaff,
+              check_in_staff: item.checkInStaff,
+              checkInMethod: item.checkInMethod || 'scan',
+              pax: item.actualPax,
+              actualPax: item.actualPax,
+              souvenirTaken: Boolean(item.souvenirGiven),
+              souvenir_taken: Boolean(item.souvenirGiven),
+              souvenirName: item.souvenirName,
             });
           }
 

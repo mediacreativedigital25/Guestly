@@ -109,19 +109,12 @@ async function optimizeImageIfNeeded(file: File, category: string): Promise<File
 async function getAuthTokenSafe(): Promise<string> {
   try {
     if (auth.currentUser) {
-      return await auth.currentUser.getIdToken();
-    }
-    if (typeof window !== 'undefined') {
-      const raw = localStorage.getItem('guestly_supabase_auth_user');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed?.uid) return `supabase-token:${parsed.uid}`;
-      }
+      return (await auth.currentUser.getIdToken()) || '';
     }
   } catch {
     // ignore
   }
-  return 'supabase-token:admin';
+  return '';
 }
 
 export const mediaService = {
@@ -191,9 +184,13 @@ export const mediaService = {
       });
 
       xhr.open('POST', '/api/media/upload');
-      xhr.setRequestHeader('X-Auth-Token', token);
-      if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.run.app')) {
-        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+      if (token) {
+        xhr.setRequestHeader('X-Auth-Token', token);
+        if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.run.app')) {
+          xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        }
       }
       xhr.send(formData);
     });
@@ -203,14 +200,18 @@ export const mediaService = {
     const token = await getAuthTokenSafe();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'X-Auth-Token': token,
+      'X-Requested-With': 'XMLHttpRequest',
     };
-    if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.run.app')) {
-      headers['Authorization'] = `Bearer ${token}`;
+    if (token) {
+      headers['X-Auth-Token'] = token;
+      if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.run.app')) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
     }
 
     const response = await fetch('/api/media/delete', {
       method: 'DELETE',
+      credentials: 'include',
       headers,
       body: JSON.stringify({ key })
     });
@@ -223,14 +224,16 @@ export const mediaService = {
 
   getInfo: async (key: string): Promise<any> => {
     const token = await getAuthTokenSafe();
-    const headers: Record<string, string> = {
-      'X-Auth-Token': token,
-    };
-    if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.run.app')) {
-      headers['Authorization'] = `Bearer ${token}`;
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers['X-Auth-Token'] = token;
+      if (typeof window !== 'undefined' && !window.location.hostname.endsWith('.run.app')) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
     }
 
     const response = await fetch(`/api/media/info?key=${encodeURIComponent(key)}`, {
+      credentials: 'include',
       headers
     });
     if (!response.ok) {
